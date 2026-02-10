@@ -1,0 +1,85 @@
+import argparse
+import torch
+import random
+import numpy as np
+import warnings
+from train_models import train_gcrngru, train_evolvegcn, train_roland, train_gnca, test_edgebank, train_roland_mem
+from models import save_trained_model
+
+import json
+import os
+
+def save_results(results, model_str, dataset_str, dataset_name, result_type, ns):
+    os.makedirs("logs", exist_ok=True)
+
+    filename = f"logs/{result_type}_{ns}_{model_str}_{dataset_str}_{dataset_name}.json"
+
+    with open(filename, "w", encoding="utf-8") as f:
+        json.dump(results, f, indent=4, ensure_ascii=False)
+
+
+def main():
+    warnings.filterwarnings("ignore")
+    
+    # Create the argument parser
+    parser = argparse.ArgumentParser(description='Process some parameters.')
+
+    # Add --dataset argument with choices
+    parser.add_argument('--dataset', type=str, choices=['ppi'], required=True)
+    parser.add_argument('--name', type=str, required=True)
+
+    # Add --model argument with choices
+    parser.add_argument('--model', type=str, choices=['evolvegcn', 'gcrngru', 'roland','gnca', 'edgebank', 'rolandmem'], required=True,
+                        help='Choose the model from: [evolvegcn, gcrngru, roland, gnca, edgebank, rolandmem]')
+
+    parser.add_argument('--ns', type=str, choices=['random','historical','active'])
+
+    parser.add_argument('--seed', type=int, help='Random seed', default=1234)
+
+    # Parse the arguments
+    args = parser.parse_args()
+
+    seed = args.seed
+    device = torch.device('cuda')
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+    torch.cuda.empty_cache()
+
+    model_str = args.model
+    dataset_str = args.dataset
+    dataset_name = args.name
+    ns = args.ns
+
+    # Print out the chosen options
+    print(f"Model to train: {args.model}")
+    print(f"Dataset: {args.dataset}")
+
+    if model_str == 'evolvegcn':
+        model, auprc = train_evolvegcn(model_str, dataset_str, dataset_name, ns, device=device)
+    elif model_str == 'gcrngru':
+        model, auprc = train_gcrngru(model_str, dataset_str, dataset_name, ns, device=device)
+    elif model_str == 'roland':
+        model, auprc = train_roland(model_str, dataset_str, dataset_name, ns, device=device)
+    elif model_str == 'gnca':
+        model, auprc = train_gnca(model_str, dataset_str, dataset_name, ns, device=device)
+    elif model_str == 'edgebank':
+        auprc = test_edgebank(dataset_str, dataset_name, ns)
+    elif model_str == 'rolandmem':
+        model, auprc = train_roland_mem(model_str, dataset_str, dataset_name, ns, device=device)
+
+
+    print(f"Saving results in logs/live_{ns}_{model_str}_{dataset_str}_{dataset_name}.txt")
+
+    if model_str != 'edgebank':
+        print(f"Saving {model} as trained_models/{model_str}_{dataset_str}_{dataset_name}.pt")
+        save_trained_model(model, model_str, dataset_str, dataset_name, ns)
+    save_results(auprc, model_str, dataset_str, dataset_name, "live", ns)
+    
+    print('Done')
+    
+if __name__ == '__main__':
+    main()
