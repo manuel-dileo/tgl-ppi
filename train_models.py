@@ -88,245 +88,173 @@ def active_negative_sampling(edge_index, num_neg_samples, undirected=True):
     neg_edge_index = torch.tensor(list(neg_edges), dtype=torch.long, device=device).t()
     return neg_edge_index
 
+def build_snapshot_split(
+    snapshots,
+    dataset,
+    dataset_str,
+    i,
+    ns,
+    historical_edges_set
+):
+    snapshot = copy.deepcopy(snapshots[i])
+
+    if snapshot.x is None:
+        snapshot.x = torch.ones(snapshot.num_nodes, 1)
+
+    # Train/Val split from current snapshot
+    transform = RandomLinkSplit(num_val=0.0, num_test=0.25)
+    train_data, _, val_data = transform(snapshot)
+
+    # Define test data (next snapshot or final train split)
+    if i != (len(snapshots) - 1):
+        test_data = copy.deepcopy(snapshots[i + 1])
+    else:
+        test_data = dataset[dataset_split_point[dataset_str]['train_split']]
+
+    num_pos_edge = test_data.edge_index.size(1)
+
+    # -------------------
+    # Negative sampling
+    # -------------------
+    if ns == 'random':
+        future_neg_edge_index = negative_sampling(
+            edge_index=test_data.edge_index,
+            num_nodes=test_data.num_nodes,
+            num_neg_samples=num_pos_edge
+        )
+
+    elif ns == 'historical':
+        current_edges = set(map(tuple, test_data.edge_index.t().tolist()))
+        historical_neg = [e for e in historical_edges_set if e not in current_edges]
+
+        if len(historical_neg) > num_pos_edge:
+            historical_neg = random.sample(historical_neg, num_pos_edge)
+
+        if len(historical_neg) == 0:
+            future_neg_edge_index = negative_sampling(
+                edge_index=test_data.edge_index,
+                num_nodes=test_data.num_nodes,
+                num_neg_samples=num_pos_edge
+            )
+        else:
+            future_neg_edge_index = torch.tensor(
+                historical_neg, dtype=torch.long
+            ).t()
+
+    elif ns == 'active':
+        future_neg_edge_index = active_negative_sampling(
+            edge_index=test_data.edge_index,
+            num_neg_samples=num_pos_edge
+        )
+
+    else:
+        raise ValueError(f"Unknown negative sampling strategy: {ns}")
+
+    # Labels
+    test_data.edge_label = torch.Tensor(
+        [1] * num_pos_edge + [0] * future_neg_edge_index.size(1)
+    )
+
+    test_data.edge_label_index = torch.cat(
+        [test_data.edge_index, future_neg_edge_index], dim=-1
+    )
+
+    return snapshot, train_data, val_data, test_data
+
+def train_live_model(
+    model,
+    model_name,
+    dataset_str,
+    dataset_name,
+    ns='random',
+    device='cpu'
+):
+    dataset = load_dataset(dataset_str, dataset_name)
+    snapshots, _, _ = train_val_test_split(dataset, dataset_str)
+
+    optimizer = torch.optim.Adam(
+        params=model.parameters(),
+        lr=lrs[dataset_str]
+    )
+
+    model.reset_parameters()
+
+    eval_singles = []
+    avgpr_singles = []
+    historical_edges_set = set()
+
+    for i in range(len(snapshots)):
+
+        snapshot, train_data, val_data, test_data = build_snapshot_split(
+            snapshots,
+            dataset,
+            dataset_str,
+            i,
+            ns,
+            historical_edges_set
+        )
+
+        model, eval_test, optimizer = ev_train_single_snapshot(
+            model,
+            snapshot,
+            dataset_str,
+            train_data,
+            val_data,
+            test_data,
+            optimizer,
+            device=device
+        )
+
+        avgpr = eval_test['auprc']
+        print(f"Snapshot: {i}")
+        print(f"\t{model_name} AUPRC Test: {avgpr}")
+
+        avgpr_singles.append(avgpr)
+        eval_singles.append(eval_test)
+
+    avgpr_all = sum(avgpr_singles) / len(avgpr_singles)
+    print(f"{model_name} AUPRC over time (training): Test: {avgpr_all}")
+
+    return model, eval_singles
+
+
 
 def train_evolvegcn(model_str, dataset_str, dataset_name, ns='random', device='cpu'):
-    """
-        Train EvolveGCN model in the live-update setting from the first snapshot until the last train set one.
-    """
-    evo = load_model(model_str, dataset_str)
-    dataset = load_dataset(dataset_str, dataset_name)
-    snapshots, _, _ = train_val_test_split(dataset, dataset_str)
-    num_snap = len(snapshots) 
-    
-    eval_singles = []
-    evo_avgpr_test_singles = []
-    
-    evopt = torch.optim.Adam(params=evo.parameters(), lr=lrs[dataset_str])
-    evo.reset_parameters()
+    model = load_model(model_str, dataset_str)
 
-    historical_edges_set = set()
-    
-    for i in range(num_snap):
-        #CREATE TRAIN + VAL + TEST SET FOR THE CURRENT SNAP
-        snapshot = copy.deepcopy(snapshots[i])
-        if snapshot.x is None:
-            snapshot.x = torch.ones(snapshot.num_nodes,1)
-        num_current_edges = len(snapshot.edge_index[0])
-        transform = RandomLinkSplit(num_val=0.0,num_test=0.25)
-        train_data, _, val_data = transform(snapshot)
-        test_data = copy.deepcopy(snapshots[i+1]) if i!=(num_snap-1) else dataset[dataset_split_point[dataset_str]['train_split']]
-        num_pos_edge = test_data.edge_index.size(1)
-        if ns == 'random':
-            future_neg_edge_index = negative_sampling(
-                edge_index=test_data.edge_index,
-                num_nodes=test_data.num_nodes,
-                num_neg_samples=num_pos_edge
-            )
-
-        elif ns == 'historical':
-            current_edges = set(map(tuple, test_data.edge_index.t().tolist()))
-            historical_neg = [e for e in historical_edges_set if e not in current_edges]
-
-            if len(historical_neg) > num_pos_edge:
-                historical_neg = random.sample(historical_neg, num_pos_edge)
-
-            if len(historical_neg) == 0:
-                future_neg_edge_index = negative_sampling(
-                    edge_index=test_data.edge_index,
-                    num_nodes=test_data.num_nodes,
-                    num_neg_samples=num_pos_edge
-                )
-            else:
-                future_neg_edge_index = torch.tensor(historical_neg, dtype=torch.long).t()
-
-        elif ns == 'active':
-            future_neg_edge_index = active_negative_sampling(
-                edge_index=test_data.edge_index,
-                num_neg_samples=num_pos_edge
-            )
-
-        else:
-            raise ValueError(f"Unknown negative sampling strategy: {ns}")
-        #edge index ok, edge_label concat, edge_label_index concat
-        test_data.edge_label = torch.Tensor(np.array([1 for i in range(num_pos_edge)] + [0 for i in range(len(future_neg_edge_index[0]))]))
-        test_data.edge_label_index = torch.cat([test_data.edge_index, future_neg_edge_index], dim=-1)
-        
-        #TRAIN AND TEST THE MODELS FOR THE CURRENT SNAP
-        evo, eval_test, evopt =\
-            ev_train_single_snapshot(evo, snapshot, dataset_str, train_data, val_data, test_data, evopt, device=device)
-        
-        #SAVE AND DISPLAY EVALUATION
-        evo_avgpr_test = eval_test['auprc']
-        print(f'Snapshot: {i}\n')
-        print(f'\tEvolveGCN AUPRC Test: {evo_avgpr_test}')
-        evo_avgpr_test_singles.append(evo_avgpr_test)
-        eval_singles.append(eval_test)
-        
-    evo_avgpr_test_all = sum(evo_avgpr_test_singles)/len(evo_avgpr_test_singles)
-    
-    print(f'EvolveGCN AUPRC over time (training): Test: {evo_avgpr_test_all}')
-    
-    return evo, eval_singles
+    return train_live_model(
+        model,
+        model_name="EvolveGCN",
+        dataset_str=dataset_str,
+        dataset_name=dataset_name,
+        ns=ns,
+        device=device
+    )
 
 def train_gnca(model_str, dataset_str, dataset_name, ns='random', device='cpu'):
-    """
-        Train GCN model in the live-update setting from the first snapshot until the last train set one.
-    """
-    gnca = load_model(model_str, dataset_str)
-    dataset = load_dataset(dataset_str, dataset_name)
-    snapshots, _, _ = train_val_test_split(dataset, dataset_str)
-    num_snap = len(snapshots) 
-    
-    eval_singles = []
-    gnca_avgpr_test_singles = []
+    model = load_model(model_str, dataset_str)
 
-    gncaopt = torch.optim.Adam(params=gnca.parameters(), lr=lrs[dataset_str])
-    gnca.reset_parameters()
+    return train_live_model(
+        model,
+        model_name="GNCA",
+        dataset_str=dataset_str,
+        dataset_name=dataset_name,
+        ns=ns,
+        device=device
+    )
 
-    historical_edges_set = set()
-    
-    for i in range(num_snap):
-        #CREATE TRAIN + VAL + TEST SET FOR THE CURRENT SNAP
-        snapshot = copy.deepcopy(snapshots[i])
-        if snapshot.x is None:
-            snapshot.x = torch.ones(snapshot.num_nodes,1)
-        num_current_edges = len(snapshot.edge_index[0])
-        transform = RandomLinkSplit(num_val=0.0,num_test=0.25)
-        train_data, _, val_data = transform(snapshot)
-        test_data = copy.deepcopy(snapshots[i+1]) if i!=(num_snap-1) else dataset[dataset_split_point[dataset_str]['train_split']]
-        num_pos_edge = test_data.edge_index.size(1)
-        if ns == 'random':
-            future_neg_edge_index = negative_sampling(
-                edge_index=test_data.edge_index,
-                num_nodes=test_data.num_nodes,
-                num_neg_samples=num_pos_edge
-            )
-
-        elif ns == 'historical':
-            current_edges = set(map(tuple, test_data.edge_index.t().tolist()))
-            historical_neg = [e for e in historical_edges_set if e not in current_edges]
-
-            if len(historical_neg) > num_pos_edge:
-                historical_neg = random.sample(historical_neg, num_pos_edge)
-
-            if len(historical_neg) == 0:
-                future_neg_edge_index = negative_sampling(
-                    edge_index=test_data.edge_index,
-                    num_nodes=test_data.num_nodes,
-                    num_neg_samples=num_pos_edge
-                )
-            else:
-                future_neg_edge_index = torch.tensor(historical_neg, dtype=torch.long).t()
-
-        elif ns == 'active':
-            future_neg_edge_index = active_negative_sampling(
-                edge_index=test_data.edge_index,
-                num_neg_samples=num_pos_edge
-            )
-
-        else:
-            raise ValueError(f"Unknown negative sampling strategy: {ns}")
-        #edge index ok, edge_label concat, edge_label_index concat
-        test_data.edge_label = torch.Tensor(np.array([1 for i in range(num_pos_edge)] + [0 for i in range(len(future_neg_edge_index[0]))]))
-        test_data.edge_label_index = torch.cat([test_data.edge_index, future_neg_edge_index], dim=-1)
-        
-        #TRAIN AND TEST THE MODELS FOR THE CURRENT SNAP
-        gnca, eval_test, gncaopt =\
-            ev_train_single_snapshot(gnca, snapshot, dataset_str, train_data, val_data, test_data, gncaopt, device=device)
-        
-        #SAVE AND DISPLAY EVALUATION
-        gnca_avgpr_test = eval_test['auprc']
-        print(f'Snapshot: {i}\n')
-        print(f'\tGNCA AUPRC Test: {gnca_avgpr_test}')
-        gnca_avgpr_test_singles.append(gnca_avgpr_test)
-        
-        eval_singles.append(eval_test)
-        
-    gnca_avgpr_test_all = sum(gnca_avgpr_test_singles)/len(gnca_avgpr_test_singles)
-    
-    print(f'GNCA AUPRC over time (training): Test: {gnca_avgpr_test_all}')
-    
-    return gnca, eval_singles
 
 def train_gcrngru(model_str, dataset_str, dataset_name, ns='random', device='cpu'):
-    """
-        Train GCRNGRU model in the live-update setting from the first snapshot until the last train set one.
-    """
-    gcgru = load_model(model_str, dataset_str)
-    dataset = load_dataset(dataset_str, dataset_name)
-    snapshots, _, _ = train_val_test_split(dataset, dataset_str)
-    num_snap = len(snapshots) 
-    
-    eval_singles = []
-    gcgru_avgpr_test_singles = []
-    
-    gcgruopt = torch.optim.Adam(params=gcgru.parameters(), lr=lrs[dataset_str])
-    gcgru.reset_parameters()
+    model = load_model(model_str, dataset_str)
 
-    historical_edges_set = set()
-    
-    for i in range(num_snap):
-         #CREATE TRAIN + VAL + TEST SET FOR THE CURRENT SNAP
-        snapshot = copy.deepcopy(snapshots[i])
-        if snapshot.x is None:
-            snapshot.x = torch.ones(snapshot.num_nodes,1)
-        num_current_edges = len(snapshot.edge_index[0])
-        transform = RandomLinkSplit(num_val=0.0,num_test=0.25)
-        train_data, _, val_data = transform(snapshot)
-        test_data = copy.deepcopy(snapshots[i+1]) if i!=(num_snap-1) else dataset[dataset_split_point[dataset_str]['train_split']]
-        num_pos_edge = test_data.edge_index.size(1)
-        if ns == 'random':
-            future_neg_edge_index = negative_sampling(
-                edge_index=test_data.edge_index,
-                num_nodes=test_data.num_nodes,
-                num_neg_samples=num_pos_edge
-            )
-
-        elif ns == 'historical':
-            current_edges = set(map(tuple, test_data.edge_index.t().tolist()))
-            historical_neg = [e for e in historical_edges_set if e not in current_edges]
-
-            if len(historical_neg) > num_pos_edge:
-                historical_neg = random.sample(historical_neg, num_pos_edge)
-
-            if len(historical_neg) == 0:
-                future_neg_edge_index = negative_sampling(
-                    edge_index=test_data.edge_index,
-                    num_nodes=test_data.num_nodes,
-                    num_neg_samples=num_pos_edge
-                )
-            else:
-                future_neg_edge_index = torch.tensor(historical_neg, dtype=torch.long).t()
-
-        elif ns == 'active':
-            future_neg_edge_index = active_negative_sampling(
-                edge_index=test_data.edge_index,
-                num_neg_samples=num_pos_edge
-            )
-
-        else:
-            raise ValueError(f"Unknown negative sampling strategy: {ns}")
-        #edge index ok, edge_label concat, edge_label_index concat
-        num_pos_edge = test_data.edge_index.size(1)
-        test_data.edge_label = torch.Tensor(np.array([1 for i in range(num_pos_edge)] + [0 for i in range(len(future_neg_edge_index[0]))]))
-        test_data.edge_label_index = torch.cat([test_data.edge_index, future_neg_edge_index], dim=-1)
-        
-        #TRAIN AND TEST THE MODELS FOR THE CURRENT SNAP
-        gcgru, eval_test, gcgruopt =\
-            ev_train_single_snapshot(gcgru, snapshot, dataset_str, train_data, val_data, test_data, gcgruopt, device=device)
-        
-        #SAVE AND DISPLAY EVALUATION
-        gcgru_avgpr_test = eval_test['auprc']
-        print(f'Snapshot: {i}\n')
-        print(f'\tGCRN-GRU AUPRC Test: {gcgru_avgpr_test}')
-        gcgru_avgpr_test_singles.append(gcgru_avgpr_test)
-        eval_singles.append(eval_test)
-        
-    gcgru_avgpr_test_all = sum(gcgru_avgpr_test_singles)/len(gcgru_avgpr_test_singles)
-    
-    print(f'EvolveGCN AUPRC over time (training): Test: {gcgru_avgpr_test_all}')
-    
-    return gcgru, eval_singles
+    return train_live_model(
+        model,
+        model_name="GCRN-GRU",
+        dataset_str=dataset_str,
+        dataset_name=dataset_name,
+        ns=ns,
+        device=device
+    )
 
 def train_roland(model_str, dataset_str, dataset_name, ns='random', device='cpu'):
     """
@@ -336,89 +264,65 @@ def train_roland(model_str, dataset_str, dataset_name, ns='random', device='cpu'
     roland = load_model(model_str, dataset_str)
     dataset = load_dataset(dataset_str, dataset_name)
     snapshots, _, _ = train_val_test_split(dataset, dataset_str)
-    
+
     eval_singles = []
     avgpr_test_singles = []
-    
+
     rolopt = torch.optim.Adam(params=roland.parameters(), lr=lrs[dataset_str])
     roland.reset_parameters()
 
-    
     num_snap = len(snapshots)
     input_channels = dataset_dim[dataset_str]['input_dim']
     num_nodes = snapshots[0].num_nodes
     hidden_dim = dataset_dim[dataset_str]['hidden_dim']
-    last_embeddings = [torch.Tensor([[0 for i in range(hidden_dim)] for j in range(num_nodes)]),\
-                                    torch.Tensor([[0 for i in range(hidden_dim)] for j in range(num_nodes)])]
-    
-    historical_edges_set = set()  # per salvare tutti gli edge passati
+
+    last_embeddings = [
+        torch.Tensor([[0 for _ in range(hidden_dim)] for _ in range(num_nodes)]),
+        torch.Tensor([[0 for _ in range(hidden_dim)] for _ in range(num_nodes)])
+    ]
+
+    historical_edges_set = set()
 
     for i in range(num_snap):
-        #CREATE TRAIN + VAL + TEST SET FOR THE CURRENT SNAP
-        snapshot = copy.deepcopy(snapshots[i])
-        if snapshot.x is None:
-            snapshot.x = torch.ones(snapshot.num_nodes,1)
-        num_current_edges = len(snapshot.edge_index[0])
-        transform = RandomLinkSplit(num_val=0.0,num_test=0.25)
-        train_data, _, val_data = transform(snapshot)
-        test_data = copy.deepcopy(snapshots[i+1]) if i!=(num_snap-1) else dataset[dataset_split_point[dataset_str]['train_split']]
-        num_pos_edge = test_data.edge_index.size(1)
-        if ns == 'random':
-            future_neg_edge_index = negative_sampling(
-                edge_index=test_data.edge_index,
-                num_nodes=test_data.num_nodes,
-                num_neg_samples=num_pos_edge
+
+        # ✅ Use shared snapshot builder
+        snapshot, train_data, val_data, test_data = build_snapshot_split(
+            snapshots,
+            dataset,
+            dataset_str,
+            i,
+            ns,
+            historical_edges_set
+        )
+
+        # TRAIN AND TEST THE MODEL FOR THE CURRENT SNAP
+        roland, rolopt, eval_test, last_embeddings = \
+            roland_train_single_snapshot(
+                roland,
+                snapshot,
+                dataset_str,
+                train_data,
+                val_data,
+                test_data,
+                i,
+                last_embeddings,
+                rolopt,
+                device
             )
 
-        elif ns == 'historical':
-            current_edges = set(map(tuple, test_data.edge_index.t().tolist()))
-            historical_neg = [e for e in historical_edges_set if e not in current_edges]
-
-            if len(historical_neg) > num_pos_edge:
-                historical_neg = random.sample(historical_neg, num_pos_edge)
-
-            if len(historical_neg) == 0:
-                future_neg_edge_index = negative_sampling(
-                    edge_index=test_data.edge_index,
-                    num_nodes=test_data.num_nodes,
-                    num_neg_samples=num_pos_edge
-                )
-            else:
-                future_neg_edge_index = torch.tensor(historical_neg, dtype=torch.long).t()
-
-        elif ns == 'active':
-            future_neg_edge_index = active_negative_sampling(
-                edge_index=test_data.edge_index,
-                num_neg_samples=num_pos_edge
-            )
-
-        else:
-            raise ValueError(f"Unknown negative sampling strategy: {ns}")
-        
-        #edge index ok, edge_label concat, edge_label_index concat
-
-        num_pos_edge = test_data.edge_index.size(1)
-        test_data.edge_label = torch.Tensor(np.array([1 for i in range(num_pos_edge)] + [0 for i in range(len(future_neg_edge_index[0]))]))
-        test_data.edge_label_index = torch.cat([test_data.edge_index, future_neg_edge_index], dim=-1)
-
-        
-        #TRAIN AND TEST THE MODEL FOR THE CURRENT SNAP
-        roland, rolopt, eval_test, last_embeddings =\
-            roland_train_single_snapshot(roland, snapshot, dataset_str, train_data, val_data, test_data, i,\
-                                  last_embeddings, rolopt, device)
-        
-        
-        #SAVE AND DISPLAY EVALUATION
+        # SAVE AND DISPLAY EVALUATION
         avgpr_test = eval_test['auprc']
         print(f'Snapshot: {i}\n\tROLAND AVGPR Test: {avgpr_test}')
+
         avgpr_test_singles.append(avgpr_test)
         eval_singles.append(eval_test)
-        
-    avgpr_test_all = sum(avgpr_test_singles)/len(avgpr_test_singles)
-    
+
+    avgpr_test_all = sum(avgpr_test_singles) / len(avgpr_test_singles)
+
     print(f'ROLAND AVGPR over time Test: {avgpr_test_all}')
-    
+
     return roland, eval_singles
+
 
 def train_roland_mem(model_str, dataset_str, dataset_name, ns='random', device='cpu'):
     """
@@ -428,89 +332,65 @@ def train_roland_mem(model_str, dataset_str, dataset_name, ns='random', device='
     roland = load_model(model_str, dataset_str)
     dataset = load_dataset(dataset_str, dataset_name)
     snapshots, _, _ = train_val_test_split(dataset, dataset_str)
-    
+
     eval_singles = []
     avgpr_test_singles = []
-    
+
     rolopt = torch.optim.Adam(params=roland.parameters(), lr=lrs[dataset_str])
     roland.reset_parameters()
 
-    
     num_snap = len(snapshots)
     input_channels = dataset_dim[dataset_str]['input_dim']
     num_nodes = snapshots[0].num_nodes
     hidden_dim = dataset_dim[dataset_str]['hidden_dim']
-    last_embeddings = [torch.Tensor([[0 for i in range(hidden_dim)] for j in range(num_nodes)]),\
-                                    torch.Tensor([[0 for i in range(hidden_dim)] for j in range(num_nodes)])]
-    
-    historical_edges_set = set()  # per salvare tutti gli edge passati
+
+    last_embeddings = [
+        torch.Tensor([[0 for _ in range(hidden_dim)] for _ in range(num_nodes)]),
+        torch.Tensor([[0 for _ in range(hidden_dim)] for _ in range(num_nodes)])
+    ]
+
+    historical_edges_set = set()
 
     for i in range(num_snap):
-        #CREATE TRAIN + VAL + TEST SET FOR THE CURRENT SNAP
-        snapshot = copy.deepcopy(snapshots[i])
-        if snapshot.x is None:
-            snapshot.x = torch.ones(snapshot.num_nodes,1)
-        num_current_edges = len(snapshot.edge_index[0])
-        transform = RandomLinkSplit(num_val=0.0,num_test=0.25)
-        train_data, _, val_data = transform(snapshot)
-        test_data = copy.deepcopy(snapshots[i+1]) if i!=(num_snap-1) else dataset[dataset_split_point[dataset_str]['train_split']]
-        num_pos_edge = test_data.edge_index.size(1)
-        if ns == 'random':
-            future_neg_edge_index = negative_sampling(
-                edge_index=test_data.edge_index,
-                num_nodes=test_data.num_nodes,
-                num_neg_samples=num_pos_edge
+
+        # ✅ Use shared snapshot builder
+        snapshot, train_data, val_data, test_data = build_snapshot_split(
+            snapshots,
+            dataset,
+            dataset_str,
+            i,
+            ns,
+            historical_edges_set
+        )
+
+        # TRAIN AND TEST THE MODEL FOR THE CURRENT SNAP
+        roland, rolopt, eval_test, last_embeddings = \
+            roland_train_single_snapshot(
+                roland,
+                snapshot,
+                dataset_str,
+                train_data,
+                val_data,
+                test_data,
+                i,
+                last_embeddings,
+                rolopt,
+                device
             )
 
-        elif ns == 'historical':
-            current_edges = set(map(tuple, test_data.edge_index.t().tolist()))
-            historical_neg = [e for e in historical_edges_set if e not in current_edges]
-
-            if len(historical_neg) > num_pos_edge:
-                historical_neg = random.sample(historical_neg, num_pos_edge)
-
-            if len(historical_neg) == 0:
-                future_neg_edge_index = negative_sampling(
-                    edge_index=test_data.edge_index,
-                    num_nodes=test_data.num_nodes,
-                    num_neg_samples=num_pos_edge
-                )
-            else:
-                future_neg_edge_index = torch.tensor(historical_neg, dtype=torch.long).t()
-
-        elif ns == 'active':
-            future_neg_edge_index = active_negative_sampling(
-                edge_index=test_data.edge_index,
-                num_neg_samples=num_pos_edge
-            )
-
-        else:
-            raise ValueError(f"Unknown negative sampling strategy: {ns}")
-        
-        #edge index ok, edge_label concat, edge_label_index concat
-
-        num_pos_edge = test_data.edge_index.size(1)
-        test_data.edge_label = torch.Tensor(np.array([1 for i in range(num_pos_edge)] + [0 for i in range(len(future_neg_edge_index[0]))]))
-        test_data.edge_label_index = torch.cat([test_data.edge_index, future_neg_edge_index], dim=-1)
-
-        
-        #TRAIN AND TEST THE MODEL FOR THE CURRENT SNAP
-        roland, rolopt, eval_test, last_embeddings =\
-            roland_train_single_snapshot(roland, snapshot, dataset_str, train_data, val_data, test_data, i,\
-                                  last_embeddings, rolopt, device)
-        
-        
-        #SAVE AND DISPLAY EVALUATION
+        # SAVE AND DISPLAY EVALUATION
         avgpr_test = eval_test['auprc']
         print(f'Snapshot: {i}\n\tROLAND AVGPR Test: {avgpr_test}')
+
         avgpr_test_singles.append(avgpr_test)
         eval_singles.append(eval_test)
-        
-    avgpr_test_all = sum(avgpr_test_singles)/len(avgpr_test_singles)
-    
+
+    avgpr_test_all = sum(avgpr_test_singles) / len(avgpr_test_singles)
+
     print(f'ROLAND AVGPR over time Test: {avgpr_test_all}')
-    
+
     return roland, eval_singles
+
 
 def train_nodeclf_roland(model_str, dataset_str, device='cpu'):
     """
@@ -910,6 +790,7 @@ def test_edgebank(dataset_str, dataset_name, ns='random'):
     """
     EdgeBank baseline for future link prediction.
     """
+
     dataset = load_dataset(dataset_str, dataset_name)
     snapshots, _, _ = train_val_test_split(dataset, dataset_str)
     num_snap = len(snapshots)
@@ -917,60 +798,19 @@ def test_edgebank(dataset_str, dataset_name, ns='random'):
     eval_singles = []
     edgebank_avgpr_test_singles = []
 
-    # Store all historical edges
     historical_edges_set = set()
 
     for i in range(num_snap):
         print(f"Snapshot: {i}")
 
-        # Current snapshot (used only to update memory)
-        snapshot = copy.deepcopy(snapshots[i])
-
-        # Future snapshot = test
-        if i != (num_snap - 1):
-            test_data = copy.deepcopy(snapshots[i + 1])
-        else:
-            test_data = dataset[dataset_split_point[dataset_str]['train_split']]
-
-        num_pos_edge = test_data.edge_index.size(1)
-
-        # Negative sampling (same logic as GNCA)
-        if ns == 'random':
-            future_neg_edge_index = negative_sampling(
-                edge_index=test_data.edge_index,
-                num_nodes=test_data.num_nodes,
-                num_neg_samples=num_pos_edge
-            )
-
-        elif ns == 'historical':
-            current_edges = set(map(tuple, test_data.edge_index.t().tolist()))
-            historical_neg = [e for e in historical_edges_set if e not in current_edges]
-
-            if len(historical_neg) > num_pos_edge:
-                historical_neg = random.sample(historical_neg, num_pos_edge)
-
-            if len(historical_neg) == 0:
-                future_neg_edge_index = negative_sampling(
-                    edge_index=test_data.edge_index,
-                    num_nodes=test_data.num_nodes,
-                    num_neg_samples=num_pos_edge
-                )
-            else:
-                future_neg_edge_index = torch.tensor(historical_neg, dtype=torch.long).t()
-        elif ns == 'active': 
-            future_neg_edge_index = active_negative_sampling( edge_index=test_data.edge_index, num_neg_samples=num_pos_edge )
-        else:
-            raise ValueError(f"Unknown negative sampling strategy: {ns}")
-
-        # Build test labels
-        test_data.edge_label = torch.tensor(
-            [1] * num_pos_edge + [0] * future_neg_edge_index.size(1),
-            dtype=torch.float
-        )
-
-        test_data.edge_label_index = torch.cat(
-            [test_data.edge_index, future_neg_edge_index],
-            dim=-1
+        # ✅ Usa funzione condivisa per costruire snapshot + test
+        snapshot, _, _, test_data = build_snapshot_split(
+            snapshots,
+            dataset,
+            dataset_str,
+            i,
+            ns,
+            historical_edges_set
         )
 
         # Evaluate EdgeBank
