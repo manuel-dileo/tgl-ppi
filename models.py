@@ -460,10 +460,8 @@ class ROLANDMEM(torch.nn.Module):
         self.state_memory = dict()
 
         # Learnable fusion weight
-        #self.alpha = nn.Parameter(torch.tensor(0.5))
-        self.alpha = nn.Parameter(torch.tensor(0.0))  # scalar
-        self.tau = 3.0
-
+        self.tau = 2.0                     # decay novelty
+        self.alpha = torch.nn.Parameter(torch.tensor(-2.0))  # Starting assigning more imp to GNN
 
         self.loss_fn = loss()
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -505,47 +503,20 @@ class ROLANDMEM(torch.nn.Module):
 
     def forward(self, x, edge_index, edge_attr,
                 edge_label_index,
-                link_label=None,
-                isnap=1,
-                previous_embeddings=None, training=True,   *args, **kwargs):
-
-        # --- Load memory ---
-        """
-        if previous_embeddings is not None and isnap > 0:
-            self.previous_embeddings = [
-                previous_embeddings[i].detach().clone()
-                for i in range(self.num_gnn_layers)
-            ]
-        """
+                isnap=1, *args, **kwargs):
 
         # --- Node encoding ---
         h = F.relu(self.preprocess1(x))
-        current_embeddings = []
-
         for z in range(self.num_gnn_layers):
-            h_new = F.relu(self.convs[z](h, edge_index, edge_attr))
-            """
-            if isnap > 0:
-                if self.update == 'gru':
-                    h = self.updates[z](h_new, self.previous_embeddings[z])
-                elif self.update == 'mlp':
-                    h = self.updates[z](torch.cat([h_new, self.previous_embeddings[z]], dim=1))
-                else:
-                    h = self.tau0 * self.previous_embeddings[z] + (1 - self.tau0) * h_new
-            else:
-                h = h_new
-
-            current_embeddings.append(h.detach().clone())
-            """
-
-        self.previous_embeddings = current_embeddings
+            h = F.relu(self.convs[z](h, edge_index, edge_attr))
 
         # --- Snapshot state embedding ---
         state_emb = F.normalize(self.state_proj(h.mean(dim=0)), dim=0)
-
         state_id, sim = self._retrieve_state(state_emb)
 
-        # Create new state if needed
+        current_embeddings = []
+
+        # --- Create new state if needed ---
         if state_id is None or (sim is not None and sim < 0.8):
             if len(self.state_memory) < self.max_states:
                 state_id = len(self.state_memory)
@@ -553,40 +524,44 @@ class ROLANDMEM(torch.nn.Module):
                     "state": state_emb.detach().clone(),
                     "edge_score": defaultdict(float)
                 }
-        
-        src, dst = edge_label_index
-        h_src = h[src]
-        h_dst = h[dst]
-        h_edge = h_src * h_dst
 
-        # GNN score
+        proto = self.state_memory[state_id]
+
+        # --- Edge embeddings ---
+        src, dst = edge_label_index
+        h_edge = h[src] * h[dst]
+
+        # --- GNN score ---
         z = F.relu(self.mlp1(h_edge))
         gnn_logit = self.postprocess1(z).squeeze(-1)
 
-        # Memory score
+        # --- Memory score + alpha novelty x reliability ---
         mem_score = torch.zeros_like(gnn_logit)
+        alpha_e = torch.zeros_like(gnn_logit)
 
-        # --- Mixed alpha learnable and determ. from novelty
-        proto = self.state_memory[state_id]
-
-        alpha = torch.zeros_like(gnn_logit)
+        tau = self.tau
+        novelty = torch.zeros_like(gnn_logit)
         for i in range(src.size(0)):
             u, v = src[i].item(), dst[i].item()
             count = proto["edge_score"].get((u, v), 0.0)
-            mem_score[i] = proto["edge_score"].get((u, v), 0.0)
-            count_t = torch.tensor(count, device=gnn_logit.device)
-            novelty = torch.exp(- count_t / self.tau)
-            alpha[i] = (1.0 - novelty) * torch.sigmoid(self.alpha)
+            mem_score[i] = count
+            novelty[i] = torch.exp(- torch.tensor(count, device=gnn_logit.device) / self.tau)
 
-        logit = (1 - alpha) * gnn_logit + alpha * mem_score
-        """
-        for i in range(src.size(0)): 
-            u, v = src[i].item(), dst[i].item() 
-            mem_score[i] = proto["edge_score"].get((u, v), 0.0)
-        # Fusion
-        logit = (1 - torch.sigmoid(self.alpha)) * gnn_logit + torch.sigmoid(self.alpha) * mem_score
-        """
+        # reliability from state retrieval
+        if sim is None:
+            reliability_e = torch.zeros_like(gnn_logit)
+        else:
+            reliability = torch.full_like(gnn_logit, float(sim)).clamp(0.0, 1.0)
+            reliability_e = reliability * torch.sigmoid(h_edge.norm(dim=1))
+
+        alpha_e = torch.sigmoid(self.alpha) * reliability_e * (1.0 - novelty)
+
+        # --- Fusion ---
+        logit = (1 - alpha_e) * gnn_logit + alpha_e * mem_score
+
         return logit, current_embeddings, state_id
+
+
 
     def loss(self, pred, link_label):
         return self.loss_fn(pred, link_label)
