@@ -94,72 +94,106 @@ def build_snapshot_split(
     dataset_str,
     i,
     ns,
-    historical_edges_set
+    historical_edges_set,
+    new_edges_only=False
 ):
     snapshot = copy.deepcopy(snapshots[i])
 
     if snapshot.x is None:
         snapshot.x = torch.ones(snapshot.num_nodes, 1)
 
-    # Train/Val split from current snapshot
+    # Train/Val split
     transform = RandomLinkSplit(num_val=0.0, num_test=0.25)
     train_data, _, val_data = transform(snapshot)
 
-    # Define test data (next snapshot or final train split)
+    # Test snapshot
     if i != (len(snapshots) - 1):
         test_data = copy.deepcopy(snapshots[i + 1])
     else:
-        test_data = dataset[dataset_split_point[dataset_str]['train_split']]
+        test_data = dataset[
+            dataset_split_point[dataset_str]['train_split']
+        ]
 
-    num_pos_edge = test_data.edge_index.size(1)
-
-    # -------------------
-    # Negative sampling
-    # -------------------
-    if ns == 'random':
-        future_neg_edge_index = negative_sampling(
-            edge_index=test_data.edge_index,
-            num_nodes=test_data.num_nodes,
-            num_neg_samples=num_pos_edge
-        )
-
-    elif ns == 'historical':
+    # -------------------------
+    # NEW EDGES FILTERING
+    # -------------------------
+    if new_edges_only:
         current_edges = set(map(tuple, test_data.edge_index.t().tolist()))
-        historical_neg = [e for e in historical_edges_set if e not in current_edges]
+        new_edges = current_edges - historical_edges_set
 
-        if len(historical_neg) > num_pos_edge:
-            historical_neg = random.sample(historical_neg, num_pos_edge)
+        if len(new_edges) == 0:
+            # No new edges → return empty test set
+            test_data.edge_index = torch.empty((2, 0), dtype=torch.long)
+            num_pos_edge = 0
+        else:
+            new_edge_tensor = torch.tensor(
+                list(new_edges),
+                dtype=torch.long
+            ).t()
 
-        if len(historical_neg) == 0:
+            test_data.edge_index = new_edge_tensor
+            num_pos_edge = new_edge_tensor.size(1)
+    else:
+        num_pos_edge = test_data.edge_index.size(1)
+
+    # -------------------------
+    # Negative sampling
+    # -------------------------
+    if num_pos_edge > 0:
+
+        if ns == 'random':
             future_neg_edge_index = negative_sampling(
                 edge_index=test_data.edge_index,
                 num_nodes=test_data.num_nodes,
                 num_neg_samples=num_pos_edge
             )
-        else:
-            future_neg_edge_index = torch.tensor(
-                historical_neg, dtype=torch.long
-            ).t()
 
-    elif ns == 'active':
-        future_neg_edge_index = active_negative_sampling(
-            edge_index=test_data.edge_index,
-            num_neg_samples=num_pos_edge
+        elif ns == 'historical':
+            current_edges = set(map(tuple, test_data.edge_index.t().tolist()))
+            historical_neg = [
+                e for e in historical_edges_set if e not in current_edges
+            ]
+
+            if len(historical_neg) > num_pos_edge:
+                historical_neg = random.sample(historical_neg, num_pos_edge)
+
+            if len(historical_neg) == 0:
+                future_neg_edge_index = negative_sampling(
+                    edge_index=test_data.edge_index,
+                    num_nodes=test_data.num_nodes,
+                    num_neg_samples=num_pos_edge
+                )
+            else:
+                future_neg_edge_index = torch.tensor(
+                    historical_neg,
+                    dtype=torch.long
+                ).t()
+
+        elif ns == 'active':
+            future_neg_edge_index = active_negative_sampling(
+                edge_index=test_data.edge_index,
+                num_neg_samples=num_pos_edge
+            )
+
+        else:
+            raise ValueError(f"Unknown negative sampling strategy: {ns}")
+
+        test_data.edge_label = torch.cat([
+            torch.ones(num_pos_edge),
+            torch.zeros(future_neg_edge_index.size(1))
+        ])
+
+        test_data.edge_label_index = torch.cat(
+            [test_data.edge_index, future_neg_edge_index],
+            dim=-1
         )
 
     else:
-        raise ValueError(f"Unknown negative sampling strategy: {ns}")
-
-    # Labels
-    test_data.edge_label = torch.Tensor(
-        [1] * num_pos_edge + [0] * future_neg_edge_index.size(1)
-    )
-
-    test_data.edge_label_index = torch.cat(
-        [test_data.edge_index, future_neg_edge_index], dim=-1
-    )
+        test_data.edge_label = torch.empty(0)
+        test_data.edge_label_index = torch.empty((2, 0), dtype=torch.long)
 
     return snapshot, train_data, val_data, test_data
+
 
 def train_live_model(
     model,
@@ -167,6 +201,7 @@ def train_live_model(
     dataset_str,
     dataset_name,
     ns='random',
+    new_edges_only=False,
     device='cpu'
 ):
     dataset = load_dataset(dataset_str, dataset_name)
@@ -191,8 +226,12 @@ def train_live_model(
             dataset_str,
             i,
             ns,
-            historical_edges_set
+            historical_edges_set,
+            new_edges_only = new_edges_only
         )
+
+        snapshot_edges = set(map(tuple, snapshot.edge_index.t().tolist()))
+        historical_edges_set |= snapshot_edges
 
         model, eval_test, optimizer = ev_train_single_snapshot(
             model,
@@ -219,7 +258,7 @@ def train_live_model(
 
 
 
-def train_evolvegcn(model_str, dataset_str, dataset_name, ns='random', device='cpu'):
+def train_evolvegcn(model_str, dataset_str, dataset_name, ns='random', new_edges_only=False, device='cpu'):
     model = load_model(model_str, dataset_str)
 
     return train_live_model(
@@ -228,10 +267,11 @@ def train_evolvegcn(model_str, dataset_str, dataset_name, ns='random', device='c
         dataset_str=dataset_str,
         dataset_name=dataset_name,
         ns=ns,
+        new_edges_only = new_edges_only,
         device=device
     )
 
-def train_gnca(model_str, dataset_str, dataset_name, ns='random', device='cpu'):
+def train_gnca(model_str, dataset_str, dataset_name, ns='random', new_edges_only=False, device='cpu'):
     model = load_model(model_str, dataset_str)
 
     return train_live_model(
@@ -240,11 +280,12 @@ def train_gnca(model_str, dataset_str, dataset_name, ns='random', device='cpu'):
         dataset_str=dataset_str,
         dataset_name=dataset_name,
         ns=ns,
+        new_edges_only = new_edges_only,
         device=device
     )
 
 
-def train_gcrngru(model_str, dataset_str, dataset_name, ns='random', device='cpu'):
+def train_gcrngru(model_str, dataset_str, dataset_name, ns='random', new_edges_only=False, device='cpu'):
     model = load_model(model_str, dataset_str)
 
     return train_live_model(
@@ -253,10 +294,11 @@ def train_gcrngru(model_str, dataset_str, dataset_name, ns='random', device='cpu
         dataset_str=dataset_str,
         dataset_name=dataset_name,
         ns=ns,
+        new_edges_only = new_edges_only,
         device=device
     )
 
-def train_roland(model_str, dataset_str, dataset_name, ns='random', device='cpu'):
+def train_roland(model_str, dataset_str, dataset_name, ns='random', new_edges_only=False, device='cpu'):
     """
         Train and evaluate ROLAND in the live update setting
     """
@@ -292,8 +334,12 @@ def train_roland(model_str, dataset_str, dataset_name, ns='random', device='cpu'
             dataset_str,
             i,
             ns,
-            historical_edges_set
+            historical_edges_set,
+            new_edges_only = new_edges_only
         )
+
+        snapshot_edges = set(map(tuple, snapshot.edge_index.t().tolist()))
+        historical_edges_set |= snapshot_edges
 
         # TRAIN AND TEST THE MODEL FOR THE CURRENT SNAP
         roland, rolopt, eval_test, last_embeddings = \
@@ -324,7 +370,7 @@ def train_roland(model_str, dataset_str, dataset_name, ns='random', device='cpu'
     return roland, eval_singles
 
 
-def train_roland_mem(model_str, dataset_str, dataset_name, ns='random', device='cpu'):
+def train_roland_mem(model_str, dataset_str, dataset_name, ns='random', new_edges_only=False, device='cpu'):
     """
         Train and evaluate ROLAND mem in the live update setting
     """
@@ -360,8 +406,12 @@ def train_roland_mem(model_str, dataset_str, dataset_name, ns='random', device='
             dataset_str,
             i,
             ns,
-            historical_edges_set
+            historical_edges_set,
+            new_edges_only = new_edges_only
         )
+
+        snapshot_edges = set(map(tuple, snapshot.edge_index.t().tolist()))
+        historical_edges_set |= snapshot_edges
 
         # TRAIN AND TEST THE MODEL FOR THE CURRENT SNAP
         roland, rolopt, eval_test, last_embeddings = \
@@ -786,7 +836,7 @@ def eval_edgebank(test_data, historical_edges_set):
     auprc = average_precision_score(y_true, y_pred)
     return {"auprc": auprc}
 
-def test_edgebank(dataset_str, dataset_name, ns='random'):
+def test_edgebank(dataset_str, dataset_name, ns='random', new_edges_only=False):
     """
     EdgeBank baseline for future link prediction.
     """
@@ -810,8 +860,12 @@ def test_edgebank(dataset_str, dataset_name, ns='random'):
             dataset_str,
             i,
             ns,
-            historical_edges_set
+            historical_edges_set,
+            new_edges_only=new_edges_only
         )
+
+        snapshot_edges = set(map(tuple, snapshot.edge_index.t().tolist()))
+        historical_edges_set |= snapshot_edges
 
         # Evaluate EdgeBank
         eval_test = eval_edgebank(test_data, historical_edges_set)

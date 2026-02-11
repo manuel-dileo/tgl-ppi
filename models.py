@@ -53,17 +53,21 @@ def load_model(model_str, dataset):
         model = NodeROLAND(input_dim = dataset_dim[dataset]['input_dim'], num_gnn_layers=2, hidden_dim=dataset_dim[dataset]['hidden_dim'])
     return model
 
-def save_trained_model(model, model_str, dataset_str, dataset_name, ns):
+def save_trained_model(model, model_str, dataset_str, dataset_name, ns, new_edges_only):
+    base = 'trained_models/ne_' if new_edges_only else "trained_models/"
     if model_str == 'roland': 
-        torch.save(model.get_memory(), f'trained_models/{model_str}_{dataset_str}_{dataset_name}_{ns}_mem.pt')
-    torch.save(model.state_dict(), f'trained_models/{model_str}_{dataset_str}_{dataset_name}_{ns}.pt')
+        torch.save(model.get_memory(), f'{base}{model_str}_{dataset_str}_{dataset_name}_{ns}_mem.pt')
+    torch.save(model.state_dict(), f'{base}{model_str}_{dataset_str}_{dataset_name}_{ns}.pt')
 
-def load_trained_model(model_str, path_param, dataset_str, dataset_name, ns):
+def load_trained_model(model_str, path_param, dataset_str, dataset_name, ns, new_edges_only):
     model = load_model(model_str, dataset_str)
     model.load_state_dict(torch.load(path_param, weights_only=False))
     memory = None
     if 'roland' in model_str:
-        memory = torch.load(f'trained_models/{model_str}_{dataset_str}_{dataset_name}_{ns}_mem.pt')
+        if new_edges_only:
+            memory = torch.load(f'trained_models/ne_{model_str}_{dataset_str}_{dataset_name}_{ns}_mem.pt')
+        else:
+            memory = torch.load(f'trained_models/{model_str}_{dataset_str}_{dataset_name}_{ns}_mem.pt')
         model.set_memory(memory)
     return model
 
