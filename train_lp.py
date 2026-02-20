@@ -28,7 +28,7 @@ def main():
     parser = argparse.ArgumentParser(description='Process some parameters.')
 
     # Add --dataset argument with choices
-    parser.add_argument('--dataset', type=str, choices=['ppi'], required=True)
+    parser.add_argument('--dataset', type=str, choices=['ppi','grn'], required=True)
     parser.add_argument('--name', type=str, required=True)
 
     # Add --model argument with choices
@@ -66,7 +66,7 @@ def main():
 
     # Print out the chosen options
     print(f"Model to train: {args.model}")
-    print(f"Dataset: {args.dataset}")
+    print(f"Dataset: {args.dataset} - {args.name}")
 
     if model_str == 'evolvegcn':
         model, auprc = train_evolvegcn(model_str, dataset_str, dataset_name, ns, new_edges_only, device=device)
