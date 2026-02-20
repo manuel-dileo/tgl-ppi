@@ -11,12 +11,11 @@ from torch_geometric_temporal import MontevideoBusDatasetLoader
 def load_dataset(dataset:str, name:str):
     """
     Load the dataset as discrete-time temporal networks in PyG.
-    We publish the code to prepare extra well-known datasets (e.g. Enron or Uci-message).
-    To use it, you neeed just to download the right source from public repositories.
-    However, we have not considered them in our paper.
     """
     if dataset=='ppi':
         out = load_ppi(name)
+    elif dataset=='grn':
+        out = load_grn(name)
 
     return out['graphs']
 
@@ -70,10 +69,10 @@ def load_ppi(name):
     feat_path = f"{base_path}/Node_Features.txt"
     df_feat = pd.read_csv(feat_path, header=None)
 
-    # colonne:
-    # 0 -> node_id (int, deciso dagli autori)
+    # columns:
+    # 0 -> node_id
     # 1 -> protein name
-    # 2.. -> feature dinamiche (T timestamp)
+    # 2.. -> features (T timestamp)
 
     node_ids = df_feat[0].astype(int).values
     protein_names = df_feat[1].astype(str).values
@@ -83,7 +82,7 @@ def load_ppi(name):
 
     num_nodes = len(node_ids)
 
-    # feature dinamiche: [num_nodes, T]
+    # dynamic features: [num_nodes, T]
     feat_values = torch.tensor(
         df_feat.iloc[:, 2:].values,
         dtype=torch.float
@@ -91,7 +90,7 @@ def load_ppi(name):
     num_timesteps = feat_values.shape[1]
 
     # ======================================================
-    # 2. LOAD EDGE LIST (IDS GIÀ CORRETTI)
+    # 2. LOAD EDGE LIST
     # ======================================================
     edge_path = f"{base_path}/Dynamic_PPIN.txt"
     df_edges = pd.read_csv(
@@ -133,7 +132,7 @@ def load_ppi(name):
             y[protein_to_id[protein]] = label_to_id[str(label)]
 
     # ======================================================
-    # 4. BUILD TEMPORAL SNAPSHOTS (NO iterrows → NO BUG)
+    # 4. BUILD TEMPORAL SNAPSHOTS
     # ======================================================
     temporal_graphs = []
 
@@ -152,11 +151,11 @@ def load_ppi(name):
             dtype=torch.float
         )
 
-        # sanity check (puoi toglierlo dopo)
+        # sanity check
         assert edge_index.size(1) == edge_attr.size(0), \
             f"Edge mismatch at t={t}"
 
-        # feature dinamica al tempo t → [num_nodes, 1]
+        # features at time t → [num_nodes, 1]
         x_t = feat_values[:, t].unsqueeze(1)
 
         data = Data(
@@ -182,9 +181,98 @@ def load_ppi(name):
         "id_to_label": id_to_label,
     }
 
+import pandas as pd
+import torch
+from torch_geometric.data import Data
 
 
+def load_grn(name):
+    """
+    Load a snapshot-based temporal GRN from CSV:
+    columns: u,i,ts,label,feat
 
+    - u   -> source node id
+    - i   -> destination node id
+    - ts  -> timestamp
+    - label -> ignored
+    - feat  -> edge feature
+    """
+
+    base_path = f"GRN/{name}.csv"
+
+    # ======================================================
+    # 1. LOAD EDGE CSV
+    # ======================================================
+    df_edges = pd.read_csv(base_path)
+
+    # rename
+    df_edges = df_edges.rename(columns={
+        "u": "SRC",
+        "i": "DST",
+        "ts": "T",
+        "feat": "W"
+    })
+
+
+    df_edges["SRC"] = df_edges["SRC"].astype(int)
+    df_edges["DST"] = df_edges["DST"].astype(int)
+    df_edges["T"]   = df_edges["T"].astype(int)
+    df_edges["W"]   = df_edges["W"].astype(float)
+
+    # ======================================================
+    # 2. COMPUTE NUM NODES
+    # ======================================================
+    num_nodes = int(
+        max(df_edges["SRC"].max(), df_edges["DST"].max()) + 1
+    )
+
+    # ======================================================
+    # 3. RANDOM NODE FEATURES (static)
+    # ======================================================
+    # 1 feature per nodo per omogeneità con PPI
+    x_random = torch.randn((num_nodes, 1), dtype=torch.float)
+
+    # ======================================================
+    # 4. BUILD TEMPORAL SNAPSHOTS
+    # ======================================================
+    temporal_graphs = []
+
+    for t in sorted(df_edges["T"].unique()):
+        df_t = df_edges[df_edges["T"] == t]
+
+        # edge_index: [2, E]
+        edge_index = torch.tensor(
+            df_t[["SRC", "DST"]].values.T,
+            dtype=torch.long
+        )
+
+        # edge_attr: [E, 1]
+        edge_attr = torch.tensor(
+            df_t[["W"]].values,
+            dtype=torch.float
+        )
+
+        # sanity check
+        assert edge_index.size(1) == edge_attr.size(0), \
+            f"Edge mismatch at t={t}"
+
+        data = Data(
+            edge_index=edge_index,
+            edge_attr=edge_attr,
+            x=x_random  # static random features
+        )
+        data.timestamp = t
+
+        temporal_graphs.append(data)
+
+    # ======================================================
+    # 5. RETURN (same structure as load_ppi)
+    # ======================================================
+    return {
+        "graphs": temporal_graphs,
+        "num_nodes": num_nodes,
+        "num_timesteps": len(temporal_graphs),
+    }
 
 
 def load_reddit_title():

@@ -33,6 +33,11 @@ dataset_split_point = {
         'val_split': 24+4,
         'test_split': 24+5+8
     },
+    'grn':{
+        'train_split': 24,
+        'val_split': 24+4,
+        'test_split': 24+5+8
+    },
     'montevideobus':{
         'train_split': 518,
         'val_split': 518+74,
@@ -57,6 +62,7 @@ lrs = {
     'reddit-title': 0.085,
     'email-eu': 1e-3,
     'ppi': 0.01,
+    'grn': 0.01,
     'montevideobus': 0.01
 }
 
@@ -493,7 +499,8 @@ epochs = {
     'reddit-title': 500,
     'email-eu': 1000,
     'ppi': 1000,
-    'montevideobus': 1000
+    'montevideobus': 1000,
+    'grn': 100
 }
 
 def ev_train_single_snapshot(model, data, dataset_str, train_data, val_data, test_data,\

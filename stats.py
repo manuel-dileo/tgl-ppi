@@ -3,8 +3,8 @@ import json
 import statistics
 import math
 
-LOG_DIR = "logs"          # change this if your json files are elsewhere
-OUTPUT_FILE = "result_stat.txt"
+LOG_DIR = "logs-node"          # change this if your json files are elsewhere
+OUTPUT_FILE = "node_result_stat.txt"
 
 
 def ceil_2(x):
