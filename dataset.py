@@ -106,7 +106,7 @@ def load_ppi(name):
     df_edges["W"]   = df_edges["W"].astype(float)
 
     # ======================================================
-    # 3. LOAD NODE LABELS (MISSING → -1)
+    # 3. LOAD NODE LABELS (BINARY: coding vs non_coding)
     # ======================================================
     label_path = "DPPIN/Node_Labels.xlsx"
     df_labels = pd.read_excel(
@@ -115,21 +115,33 @@ def load_ppi(name):
         names=["PROTEIN", "LABEL"]
     )
 
-    # inizializza tutte le label a -1
+    # -1 (missing)
     y = torch.full((num_nodes,), -1, dtype=torch.long)
 
-    # mapping solo sulle label valide
-    valid_labels = df_labels["LABEL"].dropna().astype(str).unique()
-    label_to_id = {l: i for i, l in enumerate(valid_labels)}
-    id_to_label = {i: l for l, i in label_to_id.items()}
+    # coding
+    coding_classes = {
+        "ORF-V", "ORF-U", "ORF-DU",
+        "ORF-DE", "ORF-M", "ORF"
+    }
 
-    # assegna label
+    # binary mapping
+    label_to_id = {
+        "non_coding": 0,
+        "coding": 1
+    }
+
+    id_to_label = {0: "non_coding", 1: "coding"}
+
+    # label assignment
     for _, row in df_labels.iterrows():
         protein = row["PROTEIN"]
         label = row["LABEL"]
 
         if pd.notna(label) and protein in protein_to_id:
-            y[protein_to_id[protein]] = label_to_id[str(label)]
+            if str(label) in coding_classes:
+                y[protein_to_id[protein]] = 1  # coding
+            else:
+                y[protein_to_id[protein]] = 0  # non_coding
 
     # ======================================================
     # 4. BUILD TEMPORAL SNAPSHOTS

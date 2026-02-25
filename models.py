@@ -67,7 +67,7 @@ def load_trained_model(model_str, path_param, dataset_str, dataset_name, ns, new
     model = load_model(model_str, dataset_str)
     model.load_state_dict(torch.load(path_param, weights_only=False))
     memory = None
-    if 'roland' in model_str:
+    if 'roland' == model_str:
         if new_edges_only:
             memory = torch.load(f'trained_models/ne_{model_str}_{dataset_str}_{dataset_name}_{ns}_mem.pt')
         else:

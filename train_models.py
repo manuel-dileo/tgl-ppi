@@ -29,9 +29,9 @@ dataset_split_point = {
         'test_split': 361+52+104
     },
     'ppi':{
-        'train_split': 24,
-        'val_split': 24+4,
-        'test_split': 24+5+8
+        'train_split': 12,
+        'val_split': 12+12,
+        'test_split': 12+12+12
     },
     'grn':{
         'train_split': 24,
@@ -792,9 +792,9 @@ def roland_test_streaming(model, dataset, dataset_str, device='cpu'):
         snap.edge_label_index = torch.tensor([[0],[0]]).int()
         snap.to(device)
         if i == 0:
-            h, emb, _ = model(snap.x, snap.edge_index, snap.edge_label_index, isnap=i, training=False)
+            h, emb, _ = model(snap.x, snap.edge_index, snap.edge_attr, snap.edge_label_index, isnap=i, training=False)
         else:
-            h, emb, _ = model(snap.x, snap.edge_index, snap.edge_label_index, previous_embeddings=emb, training=False)
+            h, emb, _ = model(snap.x, snap.edge_index, snap.edge_attr, snap.edge_label_index, previous_embeddings=emb, training=False)
 
     avgpr_test = []
     for i in range(len(test_data)):
@@ -810,7 +810,7 @@ def roland_test_streaming(model, dataset, dataset_str, device='cpu'):
         test_snap.edge_label = torch.Tensor(np.array([1 for i in range(num_pos_edge)] + [0 for i in range(len(future_neg_edge_index[0]))]))
         test_snap.edge_label_index = torch.cat([test_snap.edge_index, future_neg_edge_index], dim=-1)
         test_snap.to(device)
-        h, emb = model(snap.x, snap.edge_index, test_snap.edge_label_index, previous_embeddings=emb)
+        h, emb , _ = model(snap.x, snap.edge_index, snap.edge_attr, test_snap.edge_label_index, previous_embeddings=emb)
 
         pred_cont = torch.sigmoid(h).cpu().detach().numpy()
         label = test_snap.edge_label.cpu().detach().numpy()

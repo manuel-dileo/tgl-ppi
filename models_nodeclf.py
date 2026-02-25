@@ -49,11 +49,11 @@ def save_trained_model_node(model, model_str, dataset_str, dataset_name):
         torch.save(model.get_memory(), f'{base}{model_str}_{dataset_str}_{dataset_name}_mem.pt')
     torch.save(model.state_dict(), f'{base}{model_str}_{dataset_str}_{dataset_name}.pt')
 
-def load_trained_model_node(model_str, path_param, dataset_str, dataset_name, ns, new_edges_only):
-    model = load_model(model_str, dataset_str)
+def load_trained_model_node(model_str, path_param, dataset_str, dataset_name):
+    model = load_model_node(model_str, dataset_str)
     model.load_state_dict(torch.load(path_param, weights_only=False))
     memory = None
-    if 'roland' in model_str:
+    if 'roland' == model_str:
         memory = torch.load(f'trained_models/node_{model_str}_{dataset_str}_{dataset_name}_mem.pt')
         model.set_memory(memory)
     return model
@@ -242,6 +242,49 @@ class NodeROLAND(torch.nn.Module):
         #h = F.log_softmax(h)
                 
         return h, current_embeddings, None
+    
+    def node_embed(self, x, edge_index, edge_attr, isnap=1, previous_embeddings=None, *args, **kwargs):
+        #You do not need all the parameters to be different to None in test phase
+        #You can just use the saved previous embeddings and tau
+        if previous_embeddings is not None and isnap > 0: #None if test
+            if isinstance(previous_embeddings, list):
+                self.previous_embeddings = [previous_embeddings[i].clone() for i in range(self.num_gnn_layers)]
+            
+        current_embeddings = [torch.Tensor([]) for i in range(self.num_gnn_layers)]
+        
+        #Preprocess node repr
+        h = self.preprocess1(x)
+        h = h.relu()
+        
+        #ROLAND forward
+        for z in range(self.num_gnn_layers):
+            h = self.convs[z](h, edge_index, edge_attr)
+            h = h.relu()
+            #Embedding Update after first layer
+            if isnap > 0:
+                if self.update=='gru':
+                    #h = h.to(self.device)
+                    #self.previous_embeddings[z] = self.previous_embeddings[z].to(self.device)
+                    h = torch.Tensor(self.updates[z](h, self.previous_embeddings[z].clone()).detach().cpu().numpy()).to(self.device)
+                elif self.update=='mlp':
+                    hin = torch.cat((h,self.previous_embeddings[z].clone()),dim=1)
+                    if explain:
+                        h = self.updates[z](hin)
+                    else:
+                        h = torch.Tensor(self.updates[z](hin).detach().cpu().numpy()).to(self.device)
+                else:
+                    h = torch.Tensor((self.tau0 * self.previous_embeddings[z].clone() + (1-self.tau0) * h.clone()).detach().cpu().numpy()).to(self.device)
+            current_embeddings[z] = h.clone()
+
+        self.set_memory(current_embeddings)
+        
+        #return both 
+        #i)the predictions for the current snapshot 
+        #ii) the embeddings of current snapshot
+
+        h = self.mlp1(h)
+                
+        return h
 
 import torch
 import torch.nn as nn
@@ -369,5 +412,16 @@ class NodeTGNNMem(nn.Module):
 
         beta = torch.sigmoid(self.alpha) * reliability
         final_pred = gnn_pred + beta * mem_pred
-
+        
         return final_pred, [], state_id
+
+    def node_embed(self, x, edge_index, edge_attr=None, isnap=1, previous_embeddings=None, *args, **kwargs):
+        # -------- Node encoding (GNN) --------
+        h = F.relu(self.preprocess1(x))
+        for z in range(self.num_gnn_layers):
+            h = F.relu(self.convs[z](h, edge_index))
+
+        # -------- GNN node regression --------
+        z = self.mlp1(h)
+
+        return z

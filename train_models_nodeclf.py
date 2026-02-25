@@ -29,9 +29,9 @@ dataset_split_point = {
         'test_split': 361+52+104
     },
     'ppi':{
-        'train_split': 24,
-        'val_split': 24+4,
-        'test_split': 24+5+8
+        'train_split': 12,
+        'val_split': 12+12,
+        'test_split': 12+12+12
     },
     'grn':{
         'train_split': 24,
@@ -818,3 +818,102 @@ def train_tgnn_mem_future_node_regression(
     print(f"TGNN-mem over time - Avg Test MAE:  {mae_all:.6f}")
 
     return roland, eval_singles
+
+# test_node_streaming.py
+import copy
+import numpy as np
+import torch
+
+def roland_test_streaming_node(model, dataset, dataset_str, device='cpu'):
+    """
+    Streaming setting for next future gene expression.
+    """
+    model.eval()
+    model.to(device)
+
+    _, val_data, test_data = train_val_test_split(dataset, dataset_str)
+
+
+    emb = None
+    for i in range(len(val_data)):
+        snap = copy.deepcopy(val_data[i])
+        if not hasattr(snap, 'x') or snap.x is None:
+            snap.x = torch.ones(snap.num_nodes, 1)
+        snap.to(device)
+
+        try:
+            h, emb, _ = model(snap.x, snap.edge_index, snap.edge_attr, isnap=i)
+        except TypeError:
+            try:
+                h, emb, _ = model(snap.x, snap.edge_index, snap.edge_attr, previous_embeddings=None, isnap=i)
+            except TypeError:
+                h, emb, _ = model(snap.x, snap.edge_index, snap.edge_attr, isnap=i)
+
+    mae_list = []
+
+    for i in range(len(test_data) - 1):
+        # Build snapshot + node split; stores target in snapshot.x_future
+        cur_snap, _, _, _ = build_snapshot_split_future_node_regression(
+            snapshots=test_data,
+            dataset=dataset,
+            dataset_str=dataset_str,
+            i=i,
+            target_feat_idx=0,  # default 0 is correct for single feature
+            train_ratio=0.75,
+            val_ratio=0.0,
+            keep_target_2d=True,
+        )
+
+        if not hasattr(cur_snap, 'x') or cur_snap.x is None:
+            cur_snap.x = torch.ones(cur_snap.num_nodes, 1)
+
+        target_tensor = cur_snap.x_future
+
+        cur_snap.to(device)
+        target_tensor = target_tensor.to(device)
+
+        try:
+            h, emb, _ = model(cur_snap.x, cur_snap.edge_index, cur_snap.edge_attr, previous_embeddings=emb, isnap=i)
+        except TypeError:
+            try:
+                h, emb, _ = model(cur_snap.x, cur_snap.edge_index, cur_snap.edge_attr, previous_embeddings=emb, isnap=i)
+            except TypeError:
+                h, emb, _ = model(cur_snap.x, cur_snap.edge_index, cur_snap.edge_attr, isnap=i)
+
+        pred = h.cpu().detach().numpy()
+        targ = target_tensor.cpu().detach().numpy()
+
+        if pred.ndim == 1:
+            pred = pred.reshape(-1, 1)
+        if targ.ndim == 1:
+            targ = targ.reshape(-1, 1)
+
+        if pred.shape[0] != targ.shape[0]:
+            min_n = min(pred.shape[0], targ.shape[0])
+            print(f'Warning: pred nodes ({pred.shape[0]}) != target nodes ({targ.shape[0]}). Truncating to {min_n}.')
+            pred = pred[:min_n]
+            targ = targ[:min_n]
+
+        if pred.shape[1] != targ.shape[1]:
+            if targ.shape[1] == 1:
+                pred = pred[:, :1]
+            elif pred.shape[1] == 1:
+                pred = np.repeat(pred, targ.shape[1], axis=1)
+            else:
+                min_f = min(pred.shape[1], targ.shape[1])
+                pred = pred[:, :min_f]
+                targ = targ[:, :min_f]
+
+        # MAE
+        mae = float(np.mean(np.abs(pred - targ)))
+
+        print(f'test snap {i} MAE: {mae:.6f}')
+        mae_list.append(mae)
+
+    if len(mae_list) > 0:
+        avg_mae = sum(mae_list) / len(mae_list)
+        print(f'Average MAE over test: {avg_mae:.6f}')
+    else:
+        print('No test snapshots evaluated (no valid future targets found).')
+
+    return mae_list
