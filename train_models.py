@@ -364,14 +364,14 @@ def train_roland(model_str, dataset_str, dataset_name, ns='random', new_edges_on
 
         # SAVE AND DISPLAY EVALUATION
         avgpr_test = eval_test['auprc']
-        print(f'Snapshot: {i}\n\tROLAND AVGPR Test: {avgpr_test}')
+        print(f'Snapshot: {i}\n\t{model_str} AVGPR Test: {avgpr_test}')
 
         avgpr_test_singles.append(avgpr_test)
         eval_singles.append(eval_test)
 
     avgpr_test_all = sum(avgpr_test_singles) / len(avgpr_test_singles)
 
-    print(f'ROLAND AVGPR over time Test: {avgpr_test_all}')
+    print(f'{model_str} AVGPR over time Test: {avgpr_test_all}')
 
     return roland, eval_singles
 
@@ -436,63 +436,16 @@ def train_roland_mem(model_str, dataset_str, dataset_name, ns='random', new_edge
 
         # SAVE AND DISPLAY EVALUATION
         avgpr_test = eval_test['auprc']
-        print(f'Snapshot: {i}\n\tROLAND AVGPR Test: {avgpr_test}')
+        print(f'Snapshot: {i}\n\t{model_str} AVGPR Test: {avgpr_test}')
 
         avgpr_test_singles.append(avgpr_test)
         eval_singles.append(eval_test)
 
     avgpr_test_all = sum(avgpr_test_singles) / len(avgpr_test_singles)
 
-    print(f'ROLAND AVGPR over time Test: {avgpr_test_all}')
+    print(f'{model_str} AVGPR over time Test: {avgpr_test_all}')
 
     return roland, eval_singles
-
-
-def train_nodeclf_roland(model_str, dataset_str, device='cpu'):
-    """
-        Train and evaluate ROLAND in the live update setting for node clf task
-    """
-
-    roland = load_model(model_str+"_node", dataset_str)
-    dataset = load_dataset(dataset_str)
-    snapshots, _, _ = train_val_test_split(dataset, dataset_str)
-    
-    f1_test_singles = []
-    
-    rolopt = torch.optim.Adam(params=roland.parameters(), lr=lrs[dataset_str])
-    roland.reset_parameters()
-
-    
-    num_snap = len(snapshots)
-    input_channels = dataset_dim[dataset_str]['input_dim']
-    num_nodes = snapshots[0].num_nodes
-    hidden_dim = dataset_dim[dataset_str]['hidden_dim']
-    last_embeddings = [torch.Tensor([[0 for i in range(hidden_dim)] for j in range(num_nodes)]),\
-                                    torch.Tensor([[0 for i in range(hidden_dim)] for j in range(num_nodes)])]
-    
-    for i in range(num_snap):
-        #CREATE TRAIN + VAL + TEST SET FOR THE CURRENT SNAP
-        snapshot = copy.deepcopy(snapshots[i])
-        if snapshot.x is None:
-            snapshot.x = torch.ones(snapshot.num_nodes,1)
-        num_current_edges = len(snapshot.edge_index[0])
-        transform = RandomNodeSplit(num_val=0.0,num_test=0.25)
-        train_data = transform(snapshot)
-        #test_data = copy.deepcopy(snapshots[i+1]) if i!=(num_snap-1) else dataset[dataset_split_point[dataset_str]['train_split']]
-        
-        #TRAIN AND TEST THE MODEL FOR THE CURRENT SNAP
-        roland, rolopt, f1_test, last_embeddings =\
-            roland_nodeclf_train_single_snapshot(roland, snapshot, dataset_str, train_data, i, last_embeddings, rolopt, device)
-        
-        #SAVE AND DISPLAY EVALUATION
-        print(f'Snapshot: {i}\n\tROLAND F1 Test: {f1_test}')
-        f1_test_singles.append(f1_test)
-        
-    f1_test_all = sum(f1_test_singles)/len(f1_test_singles)
-    
-    print(f'ROLAND F1 over time Test: {f1_test_all}')
-    
-    return roland, f1_test_singles
 
 epochs = {
     'bitcoinotc': 500,
@@ -614,60 +567,6 @@ def roland_train_single_snapshot(model, data, dataset_str, train_data, val_data,
     #print(f'Best Epoch: {best_epoch}')
     
     return best_model, optimizer, eval_test, best_current_embeddings
-
-def roland_nodeclf_train_single_snapshot(model, data, dataset_str, train_data, isnap,\
-                          last_embeddings, optimizer, device='cpu', verbose=False):
-    
-    f1_val_max = 0
-    best_model = model
-    train_data = train_data.to(device)
-    best_epoch = -1
-    
-    tol = 5e-2
-
-    num_epochs = epochs[dataset_str]
-
-    model.to(device)
-    train_data.to(device)
-    for tnsr in last_embeddings:
-        tnsr.to(device)
-
-    train_mask, test_mask = train_data.train_mask, train_data.test_mask
-    
-    for epoch in range(num_epochs):
-        model.train()
-        ## Note
-        ## 1. Zero grad the optimizer
-        ## 2. Compute loss and backpropagate
-        ## 3. Update the model parameters
-        optimizer.zero_grad()
-
-        pred,\
-        current_embeddings =\
-            model(train_data.x, train_data.edge_index, edge_weight= train_data.edge_attr,\
-                  isnap=isnap, previous_embeddings = last_embeddings)
-        loss = model.loss(pred[train_mask], train_data.y[train_mask]) #loss to fine tune on current snapshot
-        loss.backward(retain_graph=True)  # Derive gradients.
-        optimizer.step()  # Update parameters based on gradients.
-
-        ##########################################
-
-        log = 'Epoch: {:03d}\n AVGPR Train: {:.4f}, Val: {:.4f}, Test: {:.4f}\n MRR Train: {:.4f}, Val: {:.4f}, Test: {:.4f}\n F1-Score Train: {:.4f}, Val: {:.4f}, Test: {:.4f}\n Loss: {}'
-        f1_score_val  = roland_nodeclf_test_live(model, train_data, isnap, device)
-        
-        if f1_val_max-tol <= f1_score_val:
-            f1_val_max = f1_score_val
-            best_epoch = epoch
-            best_current_embeddings = current_embeddings
-            best_model = model
-        else:
-            break
-            
-    if verbose:
-        print(f'Best Epoch: {best_epoch}')
-    #print(f'Best Epoch: {best_epoch}')
-    
-    return best_model, optimizer, f1_val_max, best_current_embeddings
 
 def ev_test_live(model, previous_snap, test_data, data, device='cpu'): 
     model.eval()

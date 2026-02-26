@@ -32,7 +32,7 @@ def main():
     parser.add_argument('--name', type=str, required=True)
 
     # Add --model argument with choices
-    parser.add_argument('--model', type=str, choices=['evolvegcn', 'gcrngru', 'roland','gnca', 'edgebank', 'rolandmem'], required=True,
+    parser.add_argument('--model', type=str, choices=['evolvegcn', 'gcrngru', 'roland','gnca', 'edgebank', 'tgnnmem'], required=True,
                         help='Choose the model from: [evolvegcn, gcrngru, roland, gnca, edgebank, rolandmem]')
 
     parser.add_argument('--ns', type=str, choices=['random','historical','active'])
@@ -78,7 +78,7 @@ def main():
         model, auprc = train_gnca(model_str, dataset_str, dataset_name, ns, new_edges_only, device=device)
     elif model_str == 'edgebank':
         auprc = test_edgebank(dataset_str, dataset_name, ns, new_edges_only)
-    elif model_str == 'rolandmem':
+    elif model_str == 'tgnnmem':
         model, auprc = train_roland_mem(model_str, dataset_str, dataset_name, ns, new_edges_only, device=device)
 
 

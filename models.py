@@ -51,8 +51,8 @@ def load_model(model_str, dataset):
         model = GNCA(input_dim = dataset_dim[dataset]['input_dim'], num_gnn_layers=2, hidden_dim=dataset_dim[dataset]['hidden_dim'])
     elif model_str == 'roland':
         model = ROLAND(input_dim = dataset_dim[dataset]['input_dim'], num_gnn_layers=2, hidden_dim=dataset_dim[dataset]['hidden_dim'])
-    elif model_str == 'rolandmem':
-        model = ROLANDMEM(input_dim = dataset_dim[dataset]['input_dim'], num_gnn_layers=2, hidden_dim=dataset_dim[dataset]['hidden_dim'])
+    elif model_str == 'tgnnmem':
+        model = TGNNMEM(input_dim = dataset_dim[dataset]['input_dim'], num_gnn_layers=2, hidden_dim=dataset_dim[dataset]['hidden_dim'])
     elif model_str == 'roland_node':
         model = NodeROLAND(input_dim = dataset_dim[dataset]['input_dim'], num_gnn_layers=2, hidden_dim=dataset_dim[dataset]['hidden_dim'])
     return model
@@ -295,7 +295,7 @@ class ROLAND(torch.nn.Module):
         return self.loss_fn(pred, link_label)
 
 
-class ROLANDMEM(torch.nn.Module):
+class TGNNMEM(torch.nn.Module):
     def __init__(self,
                  input_dim,
                  num_gnn_layers,
@@ -318,15 +318,6 @@ class ROLANDMEM(torch.nn.Module):
         self.updates = nn.ModuleList()
         self.update = update
         self.num_gnn_layers = num_gnn_layers
-
-        if update == 'avg':
-            self.tau0 = torch.nn.Parameter(torch.Tensor([0.2]))
-        else:
-            for _ in range(num_gnn_layers):
-                if update == 'gru':
-                    self.updates.append(GRUCell(hidden_dim, hidden_dim))
-                elif update == 'mlp':
-                    self.updates.append(Linear(hidden_dim * 2, hidden_dim))
 
         self.previous_embeddings = None
 
@@ -378,7 +369,6 @@ class ROLANDMEM(torch.nn.Module):
         self.preprocess1.reset_parameters()
         for i in range(self.num_gnn_layers):
             self.convs[i].reset_parameters()
-            self.updates[i].reset_parameters()
         self.postprocess1.reset_parameters()
         self.mlp1.reset_parameters()
         self.state_proj.reset_parameters()
