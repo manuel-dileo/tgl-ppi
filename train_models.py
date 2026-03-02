@@ -29,9 +29,9 @@ dataset_split_point = {
         'test_split': 361+52+104
     },
     'ppi':{
-        'train_split': 12,
-        'val_split': 12+12,
-        'test_split': 12+12+12
+        'train_split': 24,
+        'val_split': 24+4,
+        'test_split': 24+5+8
     },
     'grn':{
         'train_split': 24,
