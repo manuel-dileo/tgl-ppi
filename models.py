@@ -4,7 +4,7 @@ from torch.nn import BCEWithLogitsLoss, GRUCell, CrossEntropyLoss
 from torch_geometric.data import Data
 
 import torch_geometric.transforms as T
-from torch_geometric.nn import GCNConv,SAGEConv,GATv2Conv, GINConv, Linear, GATConv, GraphConv
+from torch_geometric.nn import GCNConv,SAGEConv,GATv2Conv, GINConv, Linear, GATConv, GraphConv, ChebConv
 
 import torch
 import numpy as np
@@ -29,7 +29,7 @@ dataset_dim = {
     },
     'ppi':{
         'input_dim': 1,
-        'hidden_dim': 2
+        'hidden_dim': 16
     },
     'grn':{
         'input_dim': 1,
@@ -53,8 +53,11 @@ def load_model(model_str, dataset):
         model = ROLAND(input_dim = dataset_dim[dataset]['input_dim'], num_gnn_layers=2, hidden_dim=dataset_dim[dataset]['hidden_dim'])
     elif model_str == 'tgnnmem':
         model = TGNNMEM(input_dim = dataset_dim[dataset]['input_dim'], num_gnn_layers=2, hidden_dim=dataset_dim[dataset]['hidden_dim'])
-    elif model_str == 'roland_node':
-        model = NodeROLAND(input_dim = dataset_dim[dataset]['input_dim'], num_gnn_layers=2, hidden_dim=dataset_dim[dataset]['hidden_dim'])
+    elif model_str == 'dygformer':
+        model = Dygformer(
+            input_dim=dataset_dim[dataset]['input_dim'],
+            hidden_dim=dataset_dim[dataset]['hidden_dim']
+        )
     return model
 
 def save_trained_model(model, model_str, dataset_str, dataset_name, ns, new_edges_only):
@@ -300,7 +303,7 @@ class TGNNMEM(torch.nn.Module):
                  input_dim,
                  num_gnn_layers,
                  hidden_dim,
-                 state_dim=64,
+                 state_dim=32,
                  max_states=12,
                  dropout=0.0,
                  update='gru',
@@ -333,8 +336,8 @@ class TGNNMEM(torch.nn.Module):
         self.state_memory = dict()
 
         # Learnable fusion weight
-        self.tau = 2.0                     # decay novelty
-        self.alpha = torch.nn.Parameter(torch.tensor(-2.0))  # Starting assigning more imp to GNN
+        self.tau = 4.0                   #4.0  # decay novelty
+        self.alpha = torch.nn.Parameter(torch.tensor(-1.0))  #-1 # Starting assigning more imp to GNN
 
         self.loss_fn = loss()
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -389,7 +392,7 @@ class TGNNMEM(torch.nn.Module):
         current_embeddings = []
 
         # --- Create new state if needed ---
-        if state_id is None or (sim is not None and sim < 0.8):
+        if state_id is None or (sim is not None and sim < 0.9):
             if len(self.state_memory) < self.max_states:
                 state_id = len(self.state_memory)
                 self.state_memory[state_id] = {
@@ -430,7 +433,9 @@ class TGNNMEM(torch.nn.Module):
 
         # --- Fusion ---
         logit = (1 - alpha_e) * gnn_logit + alpha_e * mem_score
-
+        #logit = gnn_logit
+        #logit = mem_score
+        #logit = 0.5 * gnn_logit + 0.5 * mem_score
         return logit, current_embeddings, state_id
 
 
@@ -502,4 +507,127 @@ class GNCA(torch.nn.Module):
     
     def loss(self, pred, link_label):
         return self.loss_fn(pred, link_label)
-        
+
+class Dygformer(torch.nn.Module):
+    """
+    Snapshot-compatible DyGFormer-style competitor.
+
+    This implements a temporal graph Transformer baseline using:
+    - node feature projection
+    - structural neighborhood aggregation
+    - source/destination pair sequence tokens
+    - Transformer encoder
+    - Hadamard edge decoder
+
+    Note: the original DyGFormer is for continuous-time graphs and uses
+    historical first-hop interaction sequences, neighbor co-occurrence encoding,
+    and patching. This version is adapted to your snapshot API, which currently
+    passes x, edge_index, edge_attr, and edge_label_index but not explicit
+    timestamps or sampled historical sequences.
+    """
+
+    def __init__(
+        self,
+        input_dim,
+        hidden_dim=128,
+        num_heads=4,
+        num_layers=2,
+        dropout=0.1,
+        loss=BCEWithLogitsLoss,
+    ):
+        super(Dygformer, self).__init__()
+
+        self.preprocess1 = Linear(input_dim, hidden_dim)
+        self.struct_conv = GCNConv(hidden_dim, hidden_dim)
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=hidden_dim,
+            nhead=num_heads,
+            dim_feedforward=hidden_dim * 4,
+            dropout=dropout,
+            batch_first=True,
+            activation="gelu",
+        )
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=num_layers,
+        )
+
+        self.src_role = nn.Parameter(torch.randn(1, 1, hidden_dim))
+        self.dst_role = nn.Parameter(torch.randn(1, 1, hidden_dim))
+
+        self.mlp1 = Linear(hidden_dim, hidden_dim)
+        self.postprocess1 = Linear(hidden_dim, 1)
+
+        self.loss_fn = loss()
+        self.hidden_dim = hidden_dim
+
+    def reset_parameters(self):
+        self.preprocess1.reset_parameters()
+        self.struct_conv.reset_parameters()
+        self.mlp1.reset_parameters()
+        self.postprocess1.reset_parameters()
+
+        nn.init.normal_(self.src_role, std=0.02)
+        nn.init.normal_(self.dst_role, std=0.02)
+
+        for module in self.transformer.modules():
+            if hasattr(module, "reset_parameters"):
+                module.reset_parameters()
+
+    def _encode_nodes(self, x, edge_index, edge_attr=None):
+        h = self.preprocess1(x.float())
+        h = F.relu(h)
+
+        # GCNConv can consume edge weights if edge_attr is 1D or [E, 1].
+        if edge_attr is not None:
+            if edge_attr.dim() > 1 and edge_attr.size(-1) == 1:
+                edge_weight = edge_attr.view(-1).float()
+            elif edge_attr.dim() == 1:
+                edge_weight = edge_attr.float()
+            else:
+                edge_weight = None
+        else:
+            edge_weight = None
+
+        h = self.struct_conv(h, edge_index.long(), edge_weight)
+        h = F.relu(h)
+        return h
+
+    def forward(
+        self,
+        x,
+        edge_index,
+        edge_label_index,
+        edge_attr=None,
+        *args,
+        **kwargs
+    ):
+        h = self._encode_nodes(x, edge_index, edge_attr)
+
+        src, dst = edge_label_index
+        h_src = h[src]
+        h_dst = h[dst]
+
+        # Two-token interaction sequence: [source, destination].
+        tokens = torch.stack([h_src, h_dst], dim=1)
+        tokens[:, 0:1, :] = tokens[:, 0:1, :] + self.src_role
+        tokens[:, 1:2, :] = tokens[:, 1:2, :] + self.dst_role
+
+        z = self.transformer(tokens)
+
+        # DyGFormer-style pair representation for link prediction.
+        pair_repr = z[:, 0, :] * z[:, 1, :]
+
+        out = self.mlp1(pair_repr)
+        out = F.relu(out)
+        out = self.postprocess1(out).squeeze(-1)
+
+        return out
+
+    def node_embed(self, x, edge_index, node_index, edge_attr=None):
+        h = self._encode_nodes(x, edge_index, edge_attr)
+        return h[node_index]
+
+    def loss(self, pred, link_label):
+        return self.loss_fn(pred, link_label.float())

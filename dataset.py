@@ -155,16 +155,20 @@ def load_ppi(name):
         "id_to_label": id_to_label,
     }
 
+import pandas as pd
+import torch
+from torch_geometric.data import Data
+
+
 def load_grn(name):
     """
     Load a snapshot-based temporal GRN from CSV:
     columns: u,i,ts,label,feat
 
-    - u   -> source node id
-    - i   -> destination node id
-    - ts  -> timestamp
-    - label -> ignored
-    - feat  -> edge feature
+    Priority for edge weight:
+    1) feat, if numeric
+    2) label, if feat is not numeric
+    3) raise error otherwise
     """
 
     base_path = f"GRN/{name}.csv"
@@ -174,71 +178,89 @@ def load_grn(name):
     # ======================================================
     df_edges = pd.read_csv(base_path)
 
-    # rename
+    required_cols = {"u", "i", "ts", "label", "feat"}
+    missing = required_cols - set(df_edges.columns)
+    if missing:
+        raise ValueError(f"Missing required columns in {base_path}: {missing}")
+
     df_edges = df_edges.rename(columns={
         "u": "SRC",
         "i": "DST",
         "ts": "T",
-        "feat": "W"
     })
-
 
     df_edges["SRC"] = df_edges["SRC"].astype(int)
     df_edges["DST"] = df_edges["DST"].astype(int)
-    df_edges["T"]   = df_edges["T"].astype(int)
-    df_edges["W"]   = df_edges["W"].astype(float)
+    df_edges["T"] = df_edges["T"].astype(int)
 
     # ======================================================
-    # 2. COMPUTE NUM NODES
+    # 2. CHOOSE EDGE WEIGHT COLUMN
     # ======================================================
-    num_nodes = int(
-        max(df_edges["SRC"].max(), df_edges["DST"].max()) + 1
-    )
+    feat_numeric = pd.to_numeric(df_edges["feat"], errors="coerce")
+    label_numeric = pd.to_numeric(df_edges["label"], errors="coerce")
+
+    if feat_numeric.notna().all():
+        df_edges["W"] = feat_numeric.astype(float)
+        weight_source = "feat"
+    elif label_numeric.notna().all():
+        df_edges["W"] = label_numeric.astype(float)
+        weight_source = "label"
+    else:
+        n_feat_ok = int(feat_numeric.notna().sum())
+        n_label_ok = int(label_numeric.notna().sum())
+        raise ValueError(
+            f"Neither 'feat' nor 'label' can be fully interpreted as numeric edge weights. "
+            f"Valid numeric entries: feat={n_feat_ok}/{len(df_edges)}, "
+            f"label={n_label_ok}/{len(df_edges)}"
+        )
+
+    print(f"[INFO] Using edge weights from column: {weight_source}")
 
     # ======================================================
-    # 3. RANDOM NODE FEATURES (static)
+    # 3. COMPUTE NUM NODES
     # ======================================================
-    # 1 feature per nodo per omogeneità con PPI
+    num_nodes = int(max(df_edges["SRC"].max(), df_edges["DST"].max()) + 1)
+
+    # ======================================================
+    # 4. RANDOM NODE FEATURES (static)
+    # ======================================================
     x_random = torch.randn((num_nodes, 1), dtype=torch.float)
 
     # ======================================================
-    # 4. BUILD TEMPORAL SNAPSHOTS
+    # 5. BUILD TEMPORAL SNAPSHOTS
     # ======================================================
     temporal_graphs = []
 
     for t in sorted(df_edges["T"].unique()):
         df_t = df_edges[df_edges["T"] == t]
 
-        # edge_index: [2, E]
         edge_index = torch.tensor(
             df_t[["SRC", "DST"]].values.T,
             dtype=torch.long
         )
 
-        # edge_attr: [E, 1]
         edge_attr = torch.tensor(
             df_t[["W"]].values,
             dtype=torch.float
         )
 
-        # sanity check
-        assert edge_index.size(1) == edge_attr.size(0), \
-            f"Edge mismatch at t={t}"
+        assert edge_index.size(1) == edge_attr.size(0), f"Edge mismatch at t={t}"
 
         data = Data(
             edge_index=edge_index,
             edge_attr=edge_attr,
-            x=x_random  # static random features
+            x=x_random
         )
-        data.timestamp = t
+        data.timestamp = int(t)
 
         temporal_graphs.append(data)
 
     # ======================================================
-    # 5. RETURN (same structure as load_ppi)
+    # 6. RETURN
     # ======================================================
     return {
         "graphs": temporal_graphs,
         "num_nodes": num_nodes,
         "num_timesteps": len(temporal_graphs),
+        "weight_source": weight_source,
     }

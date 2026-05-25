@@ -1,12 +1,12 @@
 import torch
-from train_models import ev_test_streaming, roland_test_streaming
+from train_models import ev_test_streaming, roland_inference
 from models import load_trained_model
 from dataset import load_dataset
 
 if __name__=='__main__':
     model_str = 'roland'
     dataset_str = 'ppi'
-    dataset_name_chk = 'Ito'
+    dataset_name_chk = 'Gavin'
     ns = 'active'
     dataset_name_unseen = 'Lambert' #Yu, Lambert
 
@@ -16,8 +16,8 @@ if __name__=='__main__':
 
     device = torch.device('cuda')
     dataset = load_dataset(dataset_str, dataset_name_unseen)
-    auprc = roland_test_streaming(model, dataset, dataset_str, device=device)
+    auprc = roland_inference(model, dataset, dataset_str, device=device)
 
-    with open(f'yeast-cycle/{dataset_name_unseen}_yeast-cycle_perf.txt','w') as file:
+    with open(f'yeast-cycle-new/{dataset_name_unseen}_yeast-cycle_perf.txt','w') as file:
         for perf in auprc:
             file.write(f'{perf}\n')

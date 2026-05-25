@@ -3,7 +3,7 @@ import torch
 import random
 import numpy as np
 import warnings
-from train_models import train_gcrngru, train_evolvegcn, train_roland, train_gnca, test_edgebank, train_roland_mem
+from train_models import train_gcrngru, train_evolvegcn, train_dygformer, train_roland, train_gnca, test_edgebank, test_edgecopy, train_roland_mem
 from models import save_trained_model
 
 import json
@@ -32,7 +32,7 @@ def main():
     parser.add_argument('--name', type=str, required=True)
 
     # Add --model argument with choices
-    parser.add_argument('--model', type=str, choices=['evolvegcn', 'gcrngru', 'roland','gnca', 'edgebank', 'tgnnmem'], required=True,
+    parser.add_argument('--model', type=str, choices=['dygformer','evolvegcn', 'gcrngru', 'roland','gnca', 'edgebank', 'tgnnmem', 'edgecopy'], required=True,
                         help='Choose the model from: [evolvegcn, gcrngru, roland, gnca, edgebank, rolandmem]')
 
     parser.add_argument('--ns', type=str, choices=['random','historical','active'])
@@ -78,13 +78,17 @@ def main():
         model, auprc = train_gnca(model_str, dataset_str, dataset_name, ns, new_edges_only, device=device)
     elif model_str == 'edgebank':
         auprc = test_edgebank(dataset_str, dataset_name, ns, new_edges_only)
+    elif model_str == 'edgecopy':
+        auprc = test_edgecopy(dataset_str, dataset_name, ns, new_edges_only)
     elif model_str == 'tgnnmem':
         model, auprc = train_roland_mem(model_str, dataset_str, dataset_name, ns, new_edges_only, device=device)
+    elif model_str == 'dygformer':
+        model, auprc = train_dygformer(model_str, dataset_str, dataset_name, ns, new_edges_only, device=device)
 
 
     print(f"Saving results in logs/(ne)_live_{ns}_{model_str}_{dataset_str}_{dataset_name}.txt")
 
-    if model_str != 'edgebank':
+    if model_str != 'edgebank' and model_str != "edgecopy":
         print(f"Saving {model} as trained_models/(ne)_{model_str}_{dataset_str}_{dataset_name}_{ns}.pt")
         save_trained_model(model, model_str, dataset_str, dataset_name, ns, new_edges_only)
     save_results(auprc, model_str, dataset_str, dataset_name, "live", ns, new_edges_only)

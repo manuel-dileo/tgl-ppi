@@ -29,9 +29,9 @@ dataset_split_point = {
         'test_split': 361+52+104
     },
     'ppi':{
-        'train_split': 12,
-        'val_split': 12+12,
-        'test_split': 12+12+12
+        'train_split': 23,
+        'val_split': 23+1,
+        'test_split': 23+1+1
     },
     'grn':{
         'train_split': 24,
@@ -819,6 +819,35 @@ def train_tgnn_mem_future_node_regression(
 
     return roland, eval_singles
 
+def train_dygformer_future_node_regression(
+    model_str: str,
+    dataset_str: str,
+    dataset_name: str,
+    target_feat_idx: int = 0,
+    device: str = "cpu",
+):
+    """
+    Wrapper to train NodeDygformer on a future node regression benchmark.
+
+    Uses the shared live node-regression loop because NodeDygformer follows
+    the standard node-regression forward API:
+
+        model(x, edge_index, edge_attr)
+
+    It predicts snapshots[i+1].x[:, target_feat_idx] from snapshot i.
+    """
+
+    model = load_model_node(model_str, dataset_str)
+
+    return train_live_model_future_node_regression(
+        model=model,
+        model_name="dygformer",
+        dataset_str=dataset_str,
+        dataset_name=dataset_name,
+        target_feat_idx=target_feat_idx,
+        device=device,
+    )
+
 # test_node_streaming.py
 import copy
 import numpy as np
@@ -917,3 +946,216 @@ def roland_test_streaming_node(model, dataset, dataset_str, device='cpu'):
         print('No test snapshots evaluated (no valid future targets found).')
 
     return mae_list
+
+def roland_inference(model, dataset, dataset_str, device='cpu'):
+    """
+    Streaming inference on TRAIN snapshots only.
+
+    No training is performed here.
+    The model is evaluated in pure inference mode using the train split
+    returned by train_val_test_split.
+
+    Computes MAE exactly like roland_test_streaming_node, but on train_data.
+    """
+
+    import copy
+    import torch
+    import numpy as np
+
+    model.eval()
+    model.to(device)
+
+    train_data, _, _ = train_val_test_split(dataset, dataset_str)
+
+    emb = None
+    mae_list = []
+
+    #
+    # Warm-up streaming over train snapshots
+    # to build temporal embeddings progressively
+    #
+    for i in range(len(train_data) - 1):
+
+        cur_snap, _, _, _ = build_snapshot_split_future_node_regression(
+            snapshots=train_data,
+            dataset=dataset,
+            dataset_str=dataset_str,
+            i=i,
+            target_feat_idx=0,
+            train_ratio=0.75,
+            val_ratio=0.0,
+            keep_target_2d=True,
+        )
+
+        if not hasattr(cur_snap, 'x') or cur_snap.x is None:
+            cur_snap.x = torch.ones(cur_snap.num_nodes, 1)
+
+        target_tensor = cur_snap.x_future
+
+        cur_snap.to(device)
+        target_tensor = target_tensor.to(device)
+
+        with torch.no_grad():
+            try:
+                h, emb, _ = model(
+                    cur_snap.x,
+                    cur_snap.edge_index,
+                    cur_snap.edge_attr,
+                    previous_embeddings=emb,
+                    isnap=i
+                )
+            except TypeError:
+                try:
+                    h, emb, _ = model(
+                        cur_snap.x,
+                        cur_snap.edge_index,
+                        cur_snap.edge_attr,
+                        isnap=i
+                    )
+                except TypeError:
+                    h, emb, _ = model(
+                        cur_snap.x,
+                        cur_snap.edge_index,
+                        cur_snap.edge_attr
+                    )
+
+        pred = h.cpu().detach().numpy()
+        targ = target_tensor.cpu().detach().numpy()
+
+        if pred.ndim == 1:
+            pred = pred.reshape(-1, 1)
+
+        if targ.ndim == 1:
+            targ = targ.reshape(-1, 1)
+
+        #
+        # Align node dimensions
+        #
+        if pred.shape[0] != targ.shape[0]:
+            min_n = min(pred.shape[0], targ.shape[0])
+
+            print(
+                f'Warning: pred nodes ({pred.shape[0]}) '
+                f'!= target nodes ({targ.shape[0]}). '
+                f'Truncating to {min_n}.'
+            )
+
+            pred = pred[:min_n]
+            targ = targ[:min_n]
+
+        #
+        # Align feature dimensions
+        #
+        if pred.shape[1] != targ.shape[1]:
+
+            if targ.shape[1] == 1:
+                pred = pred[:, :1]
+
+            elif pred.shape[1] == 1:
+                pred = np.repeat(pred, targ.shape[1], axis=1)
+
+            else:
+                min_f = min(pred.shape[1], targ.shape[1])
+                pred = pred[:, :min_f]
+                targ = targ[:, :min_f]
+
+        mae = float(np.mean(np.abs(pred - targ)))
+
+        print(f'train snap {i} MAE: {mae:.6f}')
+
+        mae_list.append(mae)
+
+    if len(mae_list) > 0:
+        avg_mae = sum(mae_list) / len(mae_list)
+        print(f'Average MAE over train inference: {avg_mae:.6f}')
+    else:
+        print('No train snapshots evaluated.')
+
+    return mae_list
+
+def test_expressioncopy(
+    dataset_str,
+    dataset_name,
+    target_feat_idx: int = 0,
+    device: str = "cpu",
+):
+    """
+    ExpressionCopy baseline for future gene expression forecasting.
+
+    Behavior:
+    - For the first 12 snapshots:
+      predict the average of all past expressions for each node.
+      For snapshot 0, fallback to current expression.
+    - For snapshots >= 12:
+      copy the expression from the corresponding snapshot in the previous cycle:
+      snapshot 12 copies snapshot 0,
+      snapshot 13 copies snapshot 1,
+      ...
+      snapshot 22 copies snapshot 10.
+
+    Task:
+    - Input at time i, target is expression at time i+1.
+    - Reports RMSE / MAE / MSE / R^2.
+    """
+
+    dataset = load_dataset(dataset_str, dataset_name)
+    snapshots, _, _ = train_val_test_split(dataset, dataset_str)
+
+    eval_singles = []
+    rmse_singles = []
+    mae_singles = []
+
+    expression_memory = []
+
+    num_snap = len(snapshots)
+
+    for i in range(num_snap - 1):
+        print(f"Snapshot: {i}")
+
+        cur_snap = copy.deepcopy(snapshots[i])
+        future_snap = copy.deepcopy(snapshots[i + 1])
+
+        if cur_snap.x is None:
+            raise ValueError("cur_snap.x is None: cannot copy expression.")
+
+        if future_snap.x is None:
+            raise ValueError("future_snap.x is None: cannot build future target.")
+
+        if cur_snap.num_nodes != future_snap.num_nodes:
+            raise ValueError(
+                f"num_nodes mismatch at snapshot {i}: "
+                f"{cur_snap.num_nodes} vs {future_snap.num_nodes}"
+            )
+
+        cur_expr = cur_snap.x[:, target_feat_idx].view(-1, 1).detach().cpu()
+        y_true = future_snap.x[:, target_feat_idx].view(-1, 1).detach().cpu()
+
+        if i < 12:
+            if len(expression_memory) == 0:
+                y_pred = cur_expr
+            else:
+                y_pred = torch.stack(expression_memory, dim=0).mean(dim=0)
+        else:
+            copied_snapshot_idx = i - 12
+            y_pred = expression_memory[copied_snapshot_idx]
+
+        metrics = _regression_metrics(y_true, y_pred)
+        metrics["snapshot_idx"] = i
+
+        print(f"\tExpressionCopy Test RMSE: {metrics['rmse']:.6f}")
+        print(f"\tExpressionCopy Test MAE:  {metrics['mae']:.6f}")
+        print(f"\tExpressionCopy Test R^2:  {metrics['r2']:.6f}")
+
+        rmse_singles.append(metrics["rmse"])
+        mae_singles.append(metrics["mae"])
+        eval_singles.append(metrics)
+
+        expression_memory.append(cur_expr)
+
+    rmse_all = float(np.nanmean(rmse_singles)) if rmse_singles else float("nan")
+    mae_all = float(np.nanmean(mae_singles)) if mae_singles else float("nan")
+
+    print(f"ExpressionCopy over time - Avg Test RMSE: {rmse_all:.6f}")
+    print(f"ExpressionCopy over time - Avg Test MAE:  {mae_all:.6f}")
+
+    return eval_singles

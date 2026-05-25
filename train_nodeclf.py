@@ -3,7 +3,7 @@ import torch
 import random
 import numpy as np
 import warnings
-from train_models_nodeclf import train_tgnn_mem_future_node_regression, train_roland_future_node_regression, train_evolvegcn_future_node_regression, train_gcrngru_future_node_regression, train_gnca_future_node_regression, train_linear_future_node_regression
+from train_models_nodeclf import train_dygformer_future_node_regression, test_expressioncopy, train_tgnn_mem_future_node_regression, train_roland_future_node_regression, train_evolvegcn_future_node_regression, train_gcrngru_future_node_regression, train_gnca_future_node_regression, train_linear_future_node_regression
 from models_nodeclf import save_trained_model_node
 
 import json
@@ -30,7 +30,7 @@ def main():
     parser.add_argument('--name', type=str, required=True)
 
     # Add --model argument with choices
-    parser.add_argument('--model', type=str, choices=['evolvegcn', 'gcrngru', 'linear','roland','gnca', 'tgnnmem'], required=True,
+    parser.add_argument('--model', type=str, choices=['dygformer','copy','evolvegcn', 'gcrngru', 'linear','roland','gnca', 'tgnnmem'], required=True,
                         help='Choose the model from: [evolvegcn, gcrngru, roland, gnca, tgnnmem]')
 
     parser.add_argument('--seed', type=int, help='Random seed', default=1234)
@@ -68,12 +68,16 @@ def main():
         model, auprc = train_tgnn_mem_future_node_regression(model_str, dataset_str, dataset_name, device=device)
     elif model_str == 'linear':
         model, auprc = train_linear_future_node_regression(model_str, dataset_str, dataset_name, device=device)
-
+    elif model_str == 'copy':
+        auprc = test_expressioncopy(dataset_str, dataset_name, device=device)
+    elif model_str == 'dygformer':
+        model, auprc = train_dygformer_future_node_regression(model_str, dataset_str, dataset_name, device=device)
 
     print(f"Saving results in logs-node/node_regr_{model_str}_{dataset_str}_{dataset_name}.txt")
 
-    print(f"Saving {model} as trained_models/node_{model_str}_{dataset_str}_{dataset_name}.pt")
-    save_trained_model_node(model, model_str, dataset_str, dataset_name)
+    if model_str != "copy":
+        print(f"Saving {model} as trained_models/node_{model_str}_{dataset_str}_{dataset_name}.pt")
+        save_trained_model_node(model, model_str, dataset_str, dataset_name)
     save_results(auprc, model_str, dataset_str, dataset_name, "regr")
     
     print('Done')

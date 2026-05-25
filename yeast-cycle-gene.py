@@ -3,7 +3,7 @@ import torch
 from models_nodeclf import load_trained_model_node
 from dataset import load_dataset
 
-from train_models_nodeclf import roland_test_streaming_node
+from train_models_nodeclf import roland_inference
 
 if __name__ == '__main__':
     model_str = 'tgnnmem'
@@ -17,9 +17,9 @@ if __name__ == '__main__':
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     dataset = load_dataset(dataset_str, dataset_name_unseen)
 
-    mae_list = roland_test_streaming_node(model, dataset, dataset_str, device=device)
+    mae_list = roland_inference(model, dataset, dataset_str, device=device)
 
-    out_path = f'yeast-cycle/{dataset_name_unseen}_yeast-cycle_nodeperf.txt'
+    out_path = f'yeast-cycle-new/{dataset_name_unseen}_yeast-cycle_nodeperf.txt'
     with open(out_path, 'w') as file:
         for perf in mae_list:
             file.write(f'{perf}\n')

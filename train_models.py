@@ -29,14 +29,19 @@ dataset_split_point = {
         'test_split': 361+52+104
     },
     'ppi':{
-        'train_split': 24,
-        'val_split': 24+4,
-        'test_split': 24+5+8
+        'train_split': 23,
+        'val_split': 23+1,
+        'test_split': 23+2
     },
     'grn':{
-        'train_split': 24,
-        'val_split': 24+4,
-        'test_split': 24+5+8
+        'train_split': 35,
+        'val_split': 35+5,
+        'test_split': 35+5+10
+    },
+    'grn-pancreas':{
+        'train_split': 10,
+        'val_split': 10+1,
+        'test_split': 10+1+3
     },
     'montevideobus':{
         'train_split': 518,
@@ -723,6 +728,93 @@ def roland_test_streaming(model, dataset, dataset_str, device='cpu'):
     print(f'AUPRC over test set: {sum(avgpr_test)/len(test_data)}')
     return avgpr_test
 
+def roland_inference(model, dataset, dataset_str, device='cpu'):
+    """
+    Link prediction inference on TRAIN snapshots only.
+
+    Same signature as roland_test_streaming.
+    No training is performed.
+    Computes AUPRC on train_data using positive edges + sampled negative edges.
+    """
+
+    import copy
+    import torch
+    import numpy as np
+    from torch_geometric.utils import negative_sampling
+    from sklearn.metrics import average_precision_score
+
+    model.eval()
+    model.to(device)
+
+    train_data, _, _ = train_val_test_split(dataset, dataset_str)
+
+    avgpr_train = []
+    emb = None
+    snap = None
+
+    with torch.no_grad():
+        for i in range(len(train_data)):
+            train_snap = copy.deepcopy(train_data[i])
+
+            if not hasattr(train_snap, 'x') or train_snap.x is None:
+                train_snap.x = torch.ones(train_snap.num_nodes, 1)
+
+            future_neg_edge_index = negative_sampling(
+                edge_index=train_snap.edge_index,
+                num_nodes=train_snap.num_nodes,
+                num_neg_samples=train_snap.edge_index.size(1)
+            )
+
+            num_pos_edge = train_snap.edge_index.size(1)
+
+            train_snap.edge_label = torch.tensor(
+                [1] * num_pos_edge + [0] * future_neg_edge_index.size(1),
+                dtype=torch.float
+            )
+
+            train_snap.edge_label_index = torch.cat(
+                [train_snap.edge_index, future_neg_edge_index],
+                dim=-1
+            )
+
+            train_snap.to(device)
+
+            if i == 0:
+                h, emb, _ = model(
+                    train_snap.x,
+                    train_snap.edge_index,
+                    train_snap.edge_attr,
+                    train_snap.edge_label_index,
+                    isnap=i,
+                    training=False
+                )
+            else:
+                h, emb, _ = model(
+                    snap.x,
+                    snap.edge_index,
+                    snap.edge_attr,
+                    train_snap.edge_label_index,
+                    previous_embeddings=emb,
+                    training=False
+                )
+
+            pred_cont = torch.sigmoid(h).cpu().detach().numpy()
+            label = train_snap.edge_label.cpu().detach().numpy()
+
+            avgpr_score = average_precision_score(label, pred_cont)
+
+            snap = copy.deepcopy(train_snap)
+
+            print(f'train snap {i} AUPRC: {avgpr_score}')
+            avgpr_train.append(avgpr_score)
+
+    if len(avgpr_train) > 0:
+        print(f'AUPRC over train inference: {sum(avgpr_train) / len(avgpr_train)}')
+    else:
+        print('No train snapshots evaluated.')
+
+    return avgpr_train
+
 def eval_edgebank(test_data, historical_edges_set):
     """
     Predict 1 if edge exists in historical_edges_set, else 0.
@@ -793,3 +885,89 @@ def test_edgebank(dataset_str, dataset_name, ns='random', new_edges_only=False):
     print(f"EdgeBank AUPRC over time (training): Test: {edgebank_avgpr_test_all}")
 
     return eval_singles
+
+def test_edgecopy(dataset_str, dataset_name, ns='random', new_edges_only=False):
+    """
+    EdgeCopy memorization baseline for future link prediction.
+
+    Behavior:
+    - For the first 12 snapshots, it acts like EdgeBank:
+      predicts 1 if an edge has appeared in previous snapshots.
+    - For snapshots >= 12, it acts as a same-phase snapshot-copy baseline:
+      snapshot 12 copies snapshot 0,
+      snapshot 13 copies snapshot 1,
+      ...
+      snapshot 23 copies snapshot 11.
+    """
+
+    dataset = load_dataset(dataset_str, dataset_name)
+    snapshots, _, _ = train_val_test_split(dataset, dataset_str)
+    num_snap = len(snapshots)
+
+    eval_singles = []
+    edgecopy_avgpr_test_singles = []
+
+    historical_edges_set = set()
+    snapshot_edges_memory = []
+
+    for i in range(num_snap):
+        print(f"Snapshot: {i}")
+
+        snapshot, _, _, test_data = build_snapshot_split(
+            snapshots,
+            dataset,
+            dataset_str,
+            i,
+            ns,
+            historical_edges_set,
+            new_edges_only=new_edges_only
+        )
+
+        snapshot_edges = set(map(tuple, snapshot.edge_index.t().tolist()))
+
+        if i < 12:
+            prediction_edges_set = historical_edges_set
+        else:
+            copied_snapshot_idx = i - 12
+            prediction_edges_set = snapshot_edges_memory[copied_snapshot_idx]
+
+        eval_test = eval_edgebank(test_data, prediction_edges_set)
+        auprc = eval_test["auprc"]
+
+        print(f"\tEdgeCopy AUPRC Test: {auprc}")
+
+        edgecopy_avgpr_test_singles.append(auprc)
+        eval_singles.append(eval_test)
+
+        snapshot_edges_memory.append(snapshot_edges)
+        historical_edges_set |= snapshot_edges
+
+    edgecopy_avgpr_test_all = (
+        sum(edgecopy_avgpr_test_singles) / len(edgecopy_avgpr_test_singles)
+    )
+
+    print(f"EdgeCopy AUPRC over time (training): Test: {edgecopy_avgpr_test_all}")
+
+    return eval_singles
+
+def train_dygformer(model_str, dataset_str, dataset_name,
+                    ns='random', new_edges_only=False, device='cpu'):
+    """
+    Train and evaluate DyGFormer in the live update setting.
+    Uses the shared live-training loop because Dygformer follows the
+    standard forward API:
+        model(x, edge_index, edge_label_index, edge_attr)
+    """
+
+    model = load_model(model_str, dataset_str)
+
+    return train_live_model(
+        model,
+        model_name="dygformer",
+        dataset_str=dataset_str,
+        dataset_name=dataset_name,
+        ns=ns,
+        new_edges_only=new_edges_only,
+        device=device
+    )
+

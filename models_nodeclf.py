@@ -41,6 +41,12 @@ def load_model_node(model_str, dataset):
         model = NodeTGNNMem(input_dim = dataset_dim[dataset]['input_dim'], num_gnn_layers=2, hidden_dim=dataset_dim[dataset]['hidden_dim'], output_dim=dataset_dim[dataset]['output_dim'])
     elif model_str == 'linear':
         model = LinearModel(input_dim = dataset_dim[dataset]['input_dim'], hidden_dim=dataset_dim[dataset]['hidden_dim'], output_dim=dataset_dim[dataset]['output_dim'])
+    elif model_str == 'dygformer':
+        model = NodeDygformer(
+            input_dim=dataset_dim[dataset]['input_dim'],
+            hidden_dim=dataset_dim[dataset]['hidden_dim'],
+            output_dim=dataset_dim[dataset]['output_dim']
+        )
     return model
 
 def save_trained_model_node(model, model_str, dataset_str, dataset_name):
@@ -411,7 +417,9 @@ class NodeTGNNMem(nn.Module):
             reliability = torch.full_like(gnn_pred, float(sim)).clamp(0.0, 1.0)
 
         beta = torch.sigmoid(self.alpha) * reliability
-        final_pred = gnn_pred + beta * mem_pred
+        #final_pred = gnn_pred + beta * mem_pred
+        #final_pred = beta * mem_pred
+        final_pred = gnn_pred + 0.5 * mem_pred
         
         return final_pred, [], state_id
 
@@ -425,3 +433,117 @@ class NodeTGNNMem(nn.Module):
         z = self.mlp1(h)
 
         return z
+
+class NodeDygformer(torch.nn.Module):
+    """
+    Snapshot-compatible DyGFormer-style model for node regression.
+
+    It mirrors Dygformer, but predicts one value per node instead of one
+    logit per candidate edge.
+    """
+
+    def __init__(
+        self,
+        input_dim,
+        hidden_dim=128,
+        output_dim=1,
+        num_heads=4,
+        num_layers=2,
+        dropout=0.1,
+    ):
+        super(NodeDygformer, self).__init__()
+
+        self.preprocess1 = Linear(input_dim, hidden_dim)
+        self.struct_conv = GCNConv(hidden_dim, hidden_dim)
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=hidden_dim,
+            nhead=num_heads,
+            dim_feedforward=hidden_dim * 4,
+            dropout=dropout,
+            batch_first=True,
+            activation="gelu",
+        )
+
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=num_layers,
+        )
+
+        self.node_role = nn.Parameter(torch.randn(1, 1, hidden_dim))
+
+        self.mlp1 = Linear(hidden_dim, hidden_dim)
+        self.postprocess1 = Linear(hidden_dim, output_dim)
+
+        self.hidden_dim = hidden_dim
+        self.output_dim = output_dim
+
+    def reset_parameters(self):
+        self.preprocess1.reset_parameters()
+        self.struct_conv.reset_parameters()
+        self.mlp1.reset_parameters()
+        self.postprocess1.reset_parameters()
+
+        nn.init.normal_(self.node_role, std=0.02)
+
+        for module in self.transformer.modules():
+            if hasattr(module, "reset_parameters"):
+                module.reset_parameters()
+
+    def _edge_weight(self, edge_attr):
+        if edge_attr is None:
+            return None
+
+        if edge_attr.dim() > 1 and edge_attr.size(-1) == 1:
+            return edge_attr.view(-1).float()
+
+        if edge_attr.dim() == 1:
+            return edge_attr.float()
+
+        return None
+
+    def _encode_nodes(self, x, edge_index, edge_attr=None):
+        h = self.preprocess1(x.float())
+        h = F.relu(h)
+
+        edge_weight = self._edge_weight(edge_attr)
+        h = self.struct_conv(h, edge_index.long(), edge_weight)
+        h = F.relu(h)
+
+        # One-token sequence per node.
+        tokens = h.unsqueeze(1) + self.node_role
+        z = self.transformer(tokens).squeeze(1)
+
+        return z
+
+    def forward(
+        self,
+        x,
+        edge_index,
+        edge_attr=None,
+        isnap=1,
+        previous_embeddings=None,
+        *args,
+        **kwargs
+    ):
+        h = self._encode_nodes(x, edge_index, edge_attr)
+
+        h = self.mlp1(h)
+        h = F.relu(h)
+        h = self.postprocess1(h)
+
+        return h
+
+    def node_embed(
+        self,
+        x,
+        edge_index,
+        edge_attr=None,
+        isnap=1,
+        previous_embeddings=None,
+        *args,
+        **kwargs
+    ):
+        h = self._encode_nodes(x, edge_index, edge_attr)
+        h = self.mlp1(h)
+        return h
