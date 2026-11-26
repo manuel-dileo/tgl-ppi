@@ -1,5 +1,5 @@
 # Learning from dynamic PPIs with temporal GNNs
-This repository contains the code behind the paper "Learning from dynamic protein interaction networks with state-memory temporal graph neural networks" under review.
+This repository contains the code behind the paper "Learning from dynamic protein interaction networks with state-memory temporal graph neural networks", accepted at Machine Learning Journal.
 
 ## Cite
 
